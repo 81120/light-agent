@@ -1,65 +1,68 @@
 defmodule AgentTui.Sidebar do
-  alias AgentTui.{Component, Theme, Utils}
+  alias AgentTui.{Env, Tui, Theme, Utils}
 
   defmodule SidebarData do
     @enforce_keys [
-      :sd_title,
-      :sd_context_tokens,
-      :sd_context_window,
-      :sd_cost_usd,
-      :sd_tools,
-      :sd_session,
-      :sd_workspace,
-      :sd_version
+      :title,
+      :context_tokens,
+      :context_window,
+      :cost_usd,
+      :tools,
+      :session,
+      :workspace,
+      :version
     ]
 
     defstruct [
-      :sd_title,
-      :sd_context_tokens,
-      :sd_context_window,
-      :sd_cost_usd,
-      :sd_tools,
-      :sd_session,
-      :sd_workspace,
-      :sd_version
+      :title,
+      :context_tokens,
+      :context_window,
+      :cost_usd,
+      :tools,
+      :session,
+      :workspace,
+      :version
     ]
   end
 
   defstruct padding_x: 2, padding_y: 1, get_data: nil
 
-  def new(get_data, opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{
+  def init(opts \\ []) do
+    %__MODULE__{
       padding_x: Keyword.get(opts, :padding_x, 2),
       padding_y: Keyword.get(opts, :padding_y, 1),
-      get_data: get_data
-    })
+      get_data: Keyword.fetch!(opts, :get_data)
+    }
   end
 
-  def render(component, width) do
-    s = Component.state(component)
+  def new(tui, get_data, opts \\ []) do
+    Tui.register(tui, __MODULE__, Keyword.put(opts, :get_data, get_data))
+  end
+
+  def render(state, width, %Env{} = env) do
     width = max(1, width)
-    content_width = max(1, width - s.padding_x * 2)
-    data = s.get_data.()
-    left = String.duplicate(" ", s.padding_x)
+    content_width = max(1, width - state.padding_x * 2)
+    data = state.get_data.(env)
+    left = String.duplicate(" ", state.padding_x)
 
     render_line = fn text ->
       pad_line(left <> trunc_line(text, content_width), width)
     end
 
     title_text =
-      if String.trim(data.sd_title) == "",
+      if String.trim(data.title) == "",
         do: "New session",
-        else: String.trim(data.sd_title)
+        else: String.trim(data.title)
 
     title =
       Theme.bold(title_text)
       |> Utils.wrap_text_with_ansi(content_width)
       |> Enum.take(3)
 
-    percent = percent_used(data.sd_context_tokens, data.sd_context_window)
+    percent = percent_used(data.context_tokens, data.context_window)
 
-    shown = Enum.take(data.sd_tools, 6)
-    extra = length(data.sd_tools) - length(shown)
+    shown = Enum.take(data.tools, 6)
+    extra = length(data.tools) - length(shown)
 
     tools =
       (Enum.map(shown, fn name -> Theme.green("● ") <> name end) ++
@@ -70,9 +73,9 @@ defmodule AgentTui.Sidebar do
       end
 
     session_line =
-      if String.trim(data.sd_session) == "",
+      if String.trim(data.session) == "",
         do: [],
-        else: [render_line.(Theme.dim(data.sd_session))]
+        else: [render_line.(Theme.dim(data.session))]
 
     body =
       Enum.map(title, render_line) ++
@@ -80,10 +83,10 @@ defmodule AgentTui.Sidebar do
           render_line.(""),
           render_line.(Theme.bold("Context")),
           render_line.(
-            format_tokens(data.sd_context_tokens) <> Theme.dim(" tokens")
+            format_tokens(data.context_tokens) <> Theme.dim(" tokens")
           ),
           render_line.(Integer.to_string(percent) <> Theme.dim("% used")),
-          render_line.(format_cost(data.sd_cost_usd) <> Theme.dim(" spent")),
+          render_line.(format_cost(data.cost_usd) <> Theme.dim(" spent")),
           render_line.(""),
           render_line.(Theme.bold("Session"))
         ] ++
@@ -96,18 +99,18 @@ defmodule AgentTui.Sidebar do
         [
           render_line.(""),
           render_line.(Theme.bold("Workspace")),
-          render_line.(Theme.dim(data.sd_workspace)),
+          render_line.(Theme.dim(data.workspace)),
           render_line.(""),
           render_line.(Theme.accent("/help") <> Theme.dim(" view docs")),
           render_line.(""),
           render_line.(
-            Theme.green("● ") <> Theme.dim("baymax " <> data.sd_version)
+            Theme.green("● ") <> Theme.dim("baymax " <> data.version)
           ),
           render_line.("")
         ]
 
-    top = List.duplicate(render_line.(""), s.padding_y)
-    top ++ body
+    top = List.duplicate(render_line.(""), state.padding_y)
+    {top ++ body, state}
   end
 
   def format_tokens(n) do

@@ -2,12 +2,12 @@ defmodule AgentCore.BuiltinTools.Bash do
   @moduledoc false
 
   alias AgentCore.BuiltinTools.ToolHelpers
-  alias AgentCore.{Schema, Types}
+  alias AgentCore.{Schema, Tool}
 
   @max_output 50_000
 
   def create(cwd \\ nil) do
-    Types.make_tool(
+    Tool.build(
       "bash",
       "Run a command with sh -c and return combined stdout/stderr. Commands run in the " <>
         "agent's working directory.",
@@ -58,19 +58,19 @@ defmodule AgentCore.BuiltinTools.Bash do
 
     cond do
       exit_code == :signaled ->
-        Types.tool_text(
+        Tool.text(
           "Command was killed by signal #{status - 128}\n#{output}",
           is_error: true
         )
 
       exit_code == 0 ->
-        Types.tool_text(
+        Tool.text(
           if(output == "", do: "(no output)", else: output),
           details: %{"exit_code" => 0, "command" => command}
         )
 
       true ->
-        Types.tool_text(
+        Tool.text(
           "Command exited with code #{exit_code}\n#{output}",
           details: %{"exit_code" => exit_code, "command" => command},
           is_error: true

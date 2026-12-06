@@ -2,10 +2,10 @@ defmodule AgentCore.BuiltinTools.WriteFile do
   @moduledoc false
 
   alias AgentCore.BuiltinTools.ToolHelpers
-  alias AgentCore.{Schema, Types}
+  alias AgentCore.{Schema, Tool}
 
   def create(cwd \\ nil) do
-    Types.make_tool(
+    Tool.build(
       "write_file",
       "Create or overwrite a UTF-8 text file. Parent directories must exist.",
       Schema.obj(
@@ -21,7 +21,7 @@ defmodule AgentCore.BuiltinTools.WriteFile do
 
         File.write!(ToolHelpers.resolve(cwd, path), content)
 
-        Types.tool_text("Wrote #{byte_size(content)} bytes to #{path}",
+        Tool.text("Wrote #{byte_size(content)} bytes to #{path}",
           details: %{"path" => path, "bytes" => byte_size(content)}
         )
       end,

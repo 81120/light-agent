@@ -1,8 +1,8 @@
 defmodule Baymax.Config do
   @moduledoc false
 
+  alias AgentCore.Model
   alias AgentLlm.{Dotenv, OpenAI}
-  alias AgentCore.Types.Model
 
   def get_config(names) do
     env = Dotenv.load()

@@ -1,7 +1,13 @@
 defmodule AgentTui.SidebarTest do
   use ExUnit.Case, async: true
 
-  alias AgentTui.{Sidebar, Utils}
+  alias AgentTui.{Component, Sidebar, Tui, Utils, VirtualTerminal}
+
+  defp make_tui do
+    {:ok, vt} = VirtualTerminal.start_link(80, 24)
+    {:ok, tui} = Tui.start_link(vt)
+    tui
+  end
 
   test "formatting" do
     assert Sidebar.format_tokens(999) == "999"
@@ -13,21 +19,24 @@ defmodule AgentTui.SidebarTest do
   end
 
   test "render" do
+    tui = make_tui()
+
     data = %Sidebar.SidebarData{
-      sd_title: "Build a table",
-      sd_context_tokens: 32_000,
-      sd_context_window: 128_000,
-      sd_cost_usd: 0.05,
-      sd_tools: ["read_file", "bash"],
-      sd_session: "1m 03s",
-      sd_workspace: "~/code/ocaml/pi",
-      sd_version: "0.1.0"
+      title: "Build a table",
+      context_tokens: 32_000,
+      context_window: 128_000,
+      cost_usd: 0.05,
+      tools: ["read_file", "bash"],
+      session: "1m 03s",
+      workspace: "~/code/ocaml/pi",
+      version: "0.1.0"
     }
 
-    sidebar = Sidebar.new(fn -> data end, padding_y: 0)
+    sidebar = Sidebar.new(tui, fn _env -> data end, padding_y: 0)
 
     plain =
-      Sidebar.render(sidebar, 34) |> Enum.map(&Utils.strip_terminal_sequences/1)
+      Component.render(sidebar, 34)
+      |> Enum.map(&Utils.strip_terminal_sequences/1)
 
     has = fn text ->
       Enum.any?(plain, fn line -> String.trim(line) == text end)

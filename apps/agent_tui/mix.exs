@@ -17,8 +17,7 @@ defmodule AgentTui.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
-      mod: {AgentTui.Application, []}
+      extra_applications: [:logger]
     ]
   end
 

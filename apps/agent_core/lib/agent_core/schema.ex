@@ -23,18 +23,6 @@ defmodule AgentCore.Schema do
     base(%{"type" => "integer"}, opts)
   end
 
-  def number(opts \\ []) do
-    base(%{"type" => "number"}, opts)
-  end
-
-  def boolean(opts \\ []) do
-    base(%{"type" => "boolean"}, opts)
-  end
-
-  def array(item, opts \\ []) do
-    base(%{"type" => "array", "items" => item}, opts)
-  end
-
   defp base(schema, opts) do
     maybe_put(schema, "description", opts[:description])
   end

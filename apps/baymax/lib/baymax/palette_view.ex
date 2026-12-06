@@ -1,32 +1,51 @@
 defmodule Baymax.PaletteView do
   @moduledoc false
 
-  alias AgentTui.{Component, Input, Keybindings, Keys, SelectList}
+  alias AgentTui.{Component, Env, Keybindings, Keys, SelectList, Tui}
 
-  defstruct filter: nil, list: nil
+  defstruct [:filter, :list]
 
-  def new(filter, list) do
-    Component.new(__MODULE__, %__MODULE__{filter: filter, list: list})
+  def init(opts) do
+    %__MODULE__{
+      filter: Keyword.fetch!(opts, :filter),
+      list: Keyword.fetch!(opts, :list)
+    }
   end
 
-  def handle_input(component, data) do
-    s = Component.state(component)
+  def new(tui, filter, list) do
+    Tui.register(tui, __MODULE__, filter: filter, list: list)
+  end
 
-    if Keybindings.matches(data, "tui.select.up") ||
-         Keybindings.matches(data, "tui.select.down") ||
-         Keybindings.matches(data, "tui.select.confirm") ||
-         Keybindings.matches(data, "tui.select.cancel") ||
-         Keys.matches_key(data, "pageup") ||
-         Keys.matches_key(data, "pagedown") do
-      SelectList.handle_input(s.list, data)
+  def filter(component), do: Component.state(component).filter
+
+  def list(component), do: Component.state(component).list
+
+  def handle_input(s, data, %Env{} = env) do
+    if select_key?(data) do
+      Env.handle_input(env, s.list, data)
     else
-      Input.handle_input(s.filter, data)
-      SelectList.set_filter(s.list, Input.get_value(s.filter))
+      Env.handle_input(env, s.filter, data)
+
+      value = Env.component_state(env, s.filter).value
+
+      Env.update_component(env, s.list, &SelectList.set_filter_state(&1, value))
     end
+
+    s
   end
 
-  def render(component, width) do
-    s = Component.state(component)
-    Input.render(s.filter, width) ++ SelectList.render(s.list, width)
+  def render(s, width, %Env{} = env) do
+    filter_lines = Env.render_component(env, s.filter, width)
+    list_lines = Env.render_component(env, s.list, width)
+    {filter_lines ++ list_lines, s}
+  end
+
+  defp select_key?(data) do
+    Keybindings.matches(data, "tui.select.up") ||
+      Keybindings.matches(data, "tui.select.down") ||
+      Keybindings.matches(data, "tui.select.confirm") ||
+      Keybindings.matches(data, "tui.select.cancel") ||
+      Keys.matches_key(data, "pageup") ||
+      Keys.matches_key(data, "pagedown")
   end
 end

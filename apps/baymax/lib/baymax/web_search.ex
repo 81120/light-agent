@@ -1,7 +1,7 @@
 defmodule Baymax.WebSearch do
   @moduledoc false
 
-  alias AgentCore.{BuiltinTools.ToolHelpers, Schema, Signal, Types}
+  alias AgentCore.{BuiltinTools.ToolHelpers, Schema, Signal, Tool}
 
   @search_url "https://api.tavily.com/search"
   @max_content_chars 800
@@ -41,7 +41,7 @@ defmodule Baymax.WebSearch do
   def format_response(_other), do: nil
 
   def create(api_key) do
-    Types.make_tool(
+    Tool.build(
       "web_search",
       "Search the web using the Tavily API. Returns an answer summary (when " <>
         "available) and the top results with title, URL, and a content snippet. " <>
@@ -58,7 +58,7 @@ defmodule Baymax.WebSearch do
       ),
       fn context ->
         if Signal.aborted?(context.signal) do
-          Types.tool_text("Operation aborted", is_error: true)
+          Tool.text("Operation aborted", is_error: true)
         else
           query = ToolHelpers.string_arg(context.args, "query")
 
@@ -100,35 +100,35 @@ defmodule Baymax.WebSearch do
           {:ok, json} ->
             case format_response(json) do
               text when is_binary(text) ->
-                Types.tool_text(text,
+                Tool.text(text,
                   details: %{"query" => query, "result_status" => status}
                 )
 
               nil ->
-                Types.tool_text("Tavily returned an unexpected response format",
+                Tool.text("Tavily returned an unexpected response format",
                   is_error: true
                 )
             end
 
           {:error, %Jason.DecodeError{} = error} ->
-            Types.tool_text(
+            Tool.text(
               "Tavily returned invalid JSON: " <> Exception.message(error),
               is_error: true
             )
         end
 
       {:ok, %Req.Response{status: status, body: body_text}} ->
-        Types.tool_text(
+        Tool.text(
           "Tavily search failed with HTTP #{status}: #{String.trim(body_text)}",
           is_error: true
         )
 
       {:error, exception} ->
-        Types.tool_text(Exception.message(exception), is_error: true)
+        Tool.text(Exception.message(exception), is_error: true)
     end
   rescue
     exception ->
-      Types.tool_text(Exception.message(exception), is_error: true)
+      Tool.text(Exception.message(exception), is_error: true)
   end
 
   defp format_result(index, item) do

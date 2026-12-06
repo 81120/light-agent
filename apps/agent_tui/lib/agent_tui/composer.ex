@@ -1,5 +1,5 @@
 defmodule AgentTui.Composer do
-  alias AgentTui.{Component, Ref, Theme, Utils}
+  alias AgentTui.{Component, Env, Tui, Theme, Utils}
 
   defstruct child: nil,
             footer_left: nil,
@@ -12,11 +12,11 @@ defmodule AgentTui.Composer do
             margin_style: nil,
             margin_x: 0
 
-  def new(opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{
+  def init(opts \\ []) do
+    %__MODULE__{
       child: Keyword.get(opts, :child),
-      footer_left: Keyword.get(opts, :footer_left, fn -> "" end),
-      footer_right: Keyword.get(opts, :footer_right, fn -> "" end),
+      footer_left: Keyword.get(opts, :footer_left, fn _env -> "" end),
+      footer_right: Keyword.get(opts, :footer_right, fn _env -> "" end),
       padding_x: Keyword.get(opts, :padding_x, 1),
       padding_right: Keyword.get(opts, :padding_right, 0),
       padding_y: Keyword.get(opts, :padding_y, 0),
@@ -24,40 +24,36 @@ defmodule AgentTui.Composer do
       margin_bottom: Keyword.get(opts, :margin_bottom, 0),
       margin_style: Keyword.get(opts, :margin_style, Theme.default_style()),
       margin_x: Keyword.get(opts, :margin_x, 0)
-    })
+    }
   end
 
+  def new(tui, opts \\ []), do: Tui.register(tui, __MODULE__, opts)
+
   def set_child(component, child) do
-    Ref.update(component.ref, fn s -> %{s | child: child} end)
+    Component.update(component, &%{&1 | child: child})
   end
 
   def set_footer(component, left, right) do
-    Ref.update(component.ref, fn s ->
-      %{s | footer_left: left, footer_right: right}
-    end)
+    Component.update(component, &%{&1 | footer_left: left, footer_right: right})
   end
 
-  def invalidate(component) do
-    case Component.state(component).child do
-      %Component{} = c -> Component.invalidate(c)
-      nil -> :ok
-    end
-  end
-
-  def render(component, width) do
-    s = Component.state(component)
+  def render(state, width, %Env{} = env) do
     width = max(1, width)
-    margin = min(s.margin_x, max(0, div(width - 1, 2)))
+    margin = min(state.margin_x, max(0, div(width - 1, 2)))
     panel_width = max(1, width - margin * 2)
-    trailing = s.padding_x + s.padding_right
-    inner_width = max(1, panel_width - s.padding_x * 2 - trailing - 2)
-    pad = String.duplicate(" ", s.padding_x)
-    right_pad = String.duplicate(" ", s.padding_right)
+    trailing = state.padding_x + state.padding_right
+    inner_width = max(1, panel_width - state.padding_x * 2 - trailing - 2)
+
+    pad = String.duplicate(" ", state.padding_x)
+    right_pad = String.duplicate(" ", state.padding_right)
 
     child_lines =
-      case s.child do
-        %Component{} = c -> Component.render(c, inner_width)
-        nil -> [""]
+      case state.child do
+        %Component{} = child ->
+          Env.render_component(env, child, inner_width)
+
+        nil ->
+          [""]
       end
 
     content =
@@ -73,11 +69,13 @@ defmodule AgentTui.Composer do
         pad <> prompt <> " " <> pad <> text <> padding <> pad <> right_pad
       end)
 
-    footer_width = max(1, panel_width - s.padding_x - 2 - s.padding_right)
-    footer = pad <> "  " <> footer_text(s, footer_width)
+    footer_width =
+      max(1, panel_width - state.padding_x - 2 - state.padding_right)
+
+    footer = pad <> "  " <> footer_text(state, env, footer_width)
     blank_row = String.duplicate(" ", panel_width)
-    blank = List.duplicate(blank_row, s.padding_y)
-    footer_blank = List.duplicate(blank_row, s.footer_gap)
+    blank = List.duplicate(blank_row, state.padding_y)
+    footer_blank = List.duplicate(blank_row, state.footer_gap)
     left = String.duplicate(" ", margin)
 
     block_rows =
@@ -90,21 +88,21 @@ defmodule AgentTui.Composer do
     margin_rows =
       List.duplicate(
         left <>
-          Theme.paint_line(s.margin_style, panel_width, blank_row) <> left,
-        s.margin_bottom
+          Theme.paint_line(state.margin_style, panel_width, blank_row) <> left,
+        state.margin_bottom
       )
 
-    block_rows ++ margin_rows
+    {block_rows ++ margin_rows, state}
   end
 
-  defp footer_text(s, width) do
-    right = fit(s.footer_right.(), width)
+  defp footer_text(state, env, width) do
+    right = fit(state.footer_right.(env), width)
     right_width = Utils.visible_width(right)
 
     left_width =
       max(0, width - right_width - if(right_width > 0, do: 1, else: 0))
 
-    left = fit(s.footer_left.(), left_width)
+    left = fit(state.footer_left.(env), left_width)
     left_width = Utils.visible_width(left)
     gap = max(0, width - left_width - right_width)
     left <> String.duplicate(" ", gap) <> right

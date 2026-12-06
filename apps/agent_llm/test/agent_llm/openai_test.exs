@@ -1,9 +1,9 @@
 defmodule AgentLlm.OpenAITest do
   use ExUnit.Case, async: true
 
-  alias AgentCore.{Ref, Signal, Types}
-  alias AgentCore.Types.Model
+  alias AgentCore.{LlmContext, Message, Model, Signal, StreamOptions}
   alias AgentLlm.OpenAI
+  alias AgentLlm.OpenAI.Stream
 
   @model %Model{
     Model.default()
@@ -35,36 +35,106 @@ defmodule AgentLlm.OpenAITest do
       ]
       |> Enum.join("\n")
 
-    events = Ref.new([])
+    {left, right} = String.split_at(sse, div(String.length(sse), 2))
 
-    emit = fn event -> Ref.update(events, &[event | &1]) end
+    test_pid = self()
+    emit = fn event -> send(test_pid, {:sse_event, event}) end
 
-    final =
-      OpenAI.stream_response(
-        @model,
-        String.split(sse, "\n"),
-        Signal.create(),
-        emit
-      )
+    stream = Stream.new(@model)
+    stream = Stream.chunk(stream, left, emit)
+    stream = Stream.chunk(stream, right, emit)
+    final = Stream.finish(stream, Signal.create(), emit)
 
     deltas =
-      events
-      |> Ref.get()
-      |> Enum.reverse()
-      |> Enum.filter(&match?({:text_delta, _index, _delta, _partial}, &1))
-      |> Enum.map(fn {:text_delta, _index, delta, _partial} -> delta end)
-      |> Enum.join("")
+      for {:text_delta, _index, delta, _partial} <- collect_events(),
+          into: "",
+          do: delta
 
     assert "Hello" == deltas
-    assert "Hello" == Types.assistant_text_of_content(final.content)
+    assert "Hello" == Message.text(final)
     assert :tool_use == final.stop_reason
     assert 10 == final.usage.input_tokens
     assert 5 == final.usage.output_tokens
     assert 15 == final.usage.total_tokens
 
-    [call] = Types.assistant_tool_calls(final.content)
+    [call] = Message.tool_calls(final.content)
 
     assert "echo" == call.name
     assert "{\"text\":\"hi\"}" == Jason.encode!(call.arguments)
+  end
+
+  test "provider streams a response over http" do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+
+    {:ok, port} = :inet.port(listen)
+
+    sse =
+      [
+        ~s(data: {"choices":[{"delta":{"content":"Hel"}}]}),
+        "",
+        ~s(data: {"choices":[{"delta":{"content":"lo"}}]}),
+        "",
+        ~s(data: {"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        "",
+        ~s(data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
+        "",
+        "data: [DONE]",
+        ""
+      ]
+      |> Enum.join("\n")
+
+    _server =
+      Task.start(fn ->
+        case :gen_tcp.accept(listen, 5000) do
+          {:ok, socket} ->
+            :gen_tcp.send(
+              socket,
+              "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: " <>
+                Integer.to_string(byte_size(sse)) <> "\r\n\r\n" <> sse
+            )
+
+            :gen_tcp.close(socket)
+
+          {:error, _reason} ->
+            :ok
+        end
+      end)
+
+    model = %Model{
+      @model
+      | base_url: "http://localhost:#{Integer.to_string(port)}/v1"
+    }
+
+    stream_fn = OpenAI.create(api_key: "test-key")
+
+    context = %LlmContext{messages: [Message.user("hi")], tools: []}
+    options = %StreamOptions{api_key: "test-key", signal: Signal.create()}
+
+    test_pid = self()
+    emit = fn event -> send(test_pid, {:sse_event, event}) end
+
+    final = stream_fn.(model, context, options, emit)
+
+    assert "Hello" == Message.text(final)
+    assert :stop == final.stop_reason
+    assert 5 == final.usage.total_tokens
+
+    deltas =
+      for {:text_delta, _index, delta, _partial} <- collect_events(),
+          into: "",
+          do: delta
+
+    assert "Hello" == deltas
+
+    :gen_tcp.close(listen)
+  end
+
+  defp collect_events do
+    receive do
+      {:sse_event, event} -> [event | collect_events()]
+    after
+      0 -> []
+    end
   end
 end

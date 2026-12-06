@@ -1,5 +1,5 @@
 defmodule AgentTui.Input do
-  alias AgentTui.{Component, Keybindings, Ref, Tui, Utils, WordNavigation}
+  alias AgentTui.{Component, Keybindings, Markdown, Tui, Utils, WordNavigation}
 
   defstruct value: "",
             cursor: 0,
@@ -15,109 +15,97 @@ defmodule AgentTui.Input do
   @paste_start "\e[200~"
   @paste_end "\e[201~"
 
-  def new(opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{
+  def init(opts \\ []) do
+    %__MODULE__{
       prompt: Keyword.get(opts, :prompt, "> "),
       placeholder: Keyword.get(opts, :placeholder, ""),
       placeholder_style: Keyword.get(opts, :placeholder_style) || fn s -> s end
-    })
+    }
   end
+
+  def new(tui, opts \\ []), do: Tui.register(tui, __MODULE__, opts)
 
   def get_value(component), do: Component.state(component).value
 
   def set_value(component, new_value) do
-    Ref.update(component.ref, fn s ->
+    Component.update(component, fn s ->
       %{s | value: new_value, cursor: min(s.cursor, byte_size(new_value))}
     end)
   end
 
   def set_on_submit(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_submit: f} end)
+    do: Component.update(component, &%{&1 | on_submit: f})
 
   def set_on_escape(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_escape: f} end)
+    do: Component.update(component, &%{&1 | on_escape: f})
 
-  def set_focused(component, focused),
-    do: Ref.update(component.ref, fn s -> %{s | focused: focused} end)
+  def set_focused(s, focused), do: %{s | focused: focused}
 
-  def handle_input(component, data) do
-    data =
-      if Tui.find_sub(data, @paste_start, 0) do
-        Ref.update(component.ref, fn s ->
-          %{s | is_in_paste: true, paste_buffer: ""}
-        end)
-
-        Tui.remove_all(data, @paste_start)
+  def handle_input(s, data, _env) do
+    {s, data} =
+      if Markdown.find_sub(data, @paste_start, 0) do
+        {%{s | is_in_paste: true, paste_buffer: ""},
+         String.replace(data, @paste_start, "")}
       else
-        data
+        {s, data}
       end
 
-    s = Component.state(component)
-
-    if s.is_in_paste do
-      paste_buffer = s.paste_buffer <> data
-
-      if end_index = Tui.find_sub(paste_buffer, @paste_end, 0) do
-        paste_content = binary_part(paste_buffer, 0, end_index)
-        handle_paste(component, paste_content)
-
-        remaining =
-          binary_part(
-            paste_buffer,
-            end_index + byte_size(@paste_end),
-            byte_size(paste_buffer) - end_index - byte_size(@paste_end)
-          )
-
-        Ref.update(component.ref, fn st ->
-          %{st | is_in_paste: false, paste_buffer: ""}
-        end)
-
-        if byte_size(remaining) > 0, do: handle_input(component, remaining)
-      else
-        Ref.update(component.ref, fn st ->
-          %{st | paste_buffer: paste_buffer}
-        end)
-      end
-    else
-      handle_key(component, data)
-    end
-
-    :ok
+    if s.is_in_paste, do: handle_paste_input(s, data), else: handle_key(s, data)
   end
 
-  defp handle_key(component, data) do
-    s = Component.state(component)
+  defp handle_paste_input(s, data) do
+    paste_buffer = s.paste_buffer <> data
 
+    if end_index = Markdown.find_sub(paste_buffer, @paste_end, 0) do
+      paste_content = binary_part(paste_buffer, 0, end_index)
+      s = handle_paste(s, paste_content)
+
+      remaining =
+        binary_part(
+          paste_buffer,
+          end_index + byte_size(@paste_end),
+          byte_size(paste_buffer) - end_index - byte_size(@paste_end)
+        )
+
+      s = %{s | is_in_paste: false, paste_buffer: ""}
+
+      if byte_size(remaining) > 0 do
+        handle_input(s, remaining, nil)
+      else
+        s
+      end
+    else
+      %{s | paste_buffer: paste_buffer}
+    end
+  end
+
+  defp handle_key(s, data) do
     cond do
       Keybindings.matches(data, "tui.select.cancel") ->
-        case s.on_escape do
-          f when is_function(f) -> f.()
-          nil -> :ok
-        end
+        if is_function(s.on_escape), do: s.on_escape.()
+        s
 
       Keybindings.matches(data, "tui.input.submit") or data == "\n" ->
-        case s.on_submit do
-          f when is_function(f) -> f.(s.value)
-          nil -> :ok
-        end
+        if is_function(s.on_submit), do: s.on_submit.(s.value)
+        s
 
       Keybindings.matches(data, "tui.editor.deleteCharBackward") ->
-        handle_backspace(component)
+        handle_backspace(s)
 
       Keybindings.matches(data, "tui.editor.deleteCharForward") ->
-        handle_forward_delete(component)
+        handle_forward_delete(s)
 
       Keybindings.matches(data, "tui.editor.deleteWordBackward") ->
-        delete_word_backwards(component)
+        delete_word_backwards(s)
 
       Keybindings.matches(data, "tui.editor.deleteWordForward") ->
-        delete_word_forward(component)
+        delete_word_forward(s)
 
       Keybindings.matches(data, "tui.editor.deleteToLineStart") ->
-        delete_to_line_start(component)
+        delete_to_line_start(s)
 
       Keybindings.matches(data, "tui.editor.deleteToLineEnd") ->
-        delete_to_line_end(component)
+        delete_to_line_end(s)
 
       Keybindings.matches(data, "tui.editor.cursorLeft") ->
         if s.cursor > 0 do
@@ -125,15 +113,13 @@ defmodule AgentTui.Input do
 
           case Enum.reverse(Utils.graphemes(before_cursor)) do
             [last_grapheme | _] ->
-              Ref.update(component.ref, fn st ->
-                %{st | cursor: st.cursor - byte_size(last_grapheme)}
-              end)
+              %{s | cursor: s.cursor - byte_size(last_grapheme)}
 
             [] ->
-              Ref.update(component.ref, fn st ->
-                %{st | cursor: st.cursor - 1}
-              end)
+              %{s | cursor: s.cursor - 1}
           end
+        else
+          s
         end
 
       Keybindings.matches(data, "tui.editor.cursorRight") ->
@@ -143,33 +129,37 @@ defmodule AgentTui.Input do
 
           case Utils.graphemes(after_cursor) do
             [first_grapheme | _] ->
-              Ref.update(component.ref, fn st ->
-                %{st | cursor: st.cursor + byte_size(first_grapheme)}
-              end)
+              %{s | cursor: s.cursor + byte_size(first_grapheme)}
 
             [] ->
-              Ref.update(component.ref, fn st ->
-                %{st | cursor: st.cursor + 1}
-              end)
+              %{s | cursor: s.cursor + 1}
           end
+        else
+          s
         end
 
       Keybindings.matches(data, "tui.editor.cursorLineStart") ->
-        Ref.update(component.ref, fn st -> %{st | cursor: 0} end)
+        %{s | cursor: 0}
 
       Keybindings.matches(data, "tui.editor.cursorLineEnd") ->
-        Ref.update(component.ref, fn st ->
-          %{st | cursor: byte_size(st.value)}
-        end)
+        %{s | cursor: byte_size(s.value)}
 
       Keybindings.matches(data, "tui.editor.cursorWordLeft") ->
-        move_word_backwards(component)
+        if s.cursor > 0 do
+          %{s | cursor: WordNavigation.find_word_backward(s.value, s.cursor)}
+        else
+          s
+        end
 
       Keybindings.matches(data, "tui.editor.cursorWordRight") ->
-        move_word_forwards(component)
+        if s.cursor < byte_size(s.value) do
+          %{s | cursor: WordNavigation.find_word_forward(s.value, s.cursor)}
+        else
+          s
+        end
 
       true ->
-        unless has_control_chars?(data), do: insert_character(component, data)
+        if has_control_chars?(data), do: s, else: insert_character(s, data)
     end
   end
 
@@ -186,19 +176,15 @@ defmodule AgentTui.Input do
     end)
   end
 
-  defp insert_character(component, char) do
-    Ref.update(component.ref, fn s ->
-      value =
-        binary_part(s.value, 0, s.cursor) <>
-          char <> binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor)
+  defp insert_character(s, char) do
+    value =
+      binary_part(s.value, 0, s.cursor) <>
+        char <> binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor)
 
-      %{s | value: value, cursor: s.cursor + byte_size(char)}
-    end)
+    %{s | value: value, cursor: s.cursor + byte_size(char)}
   end
 
-  defp handle_backspace(component) do
-    s = Component.state(component)
-
+  defp handle_backspace(s) do
     if s.cursor > 0 do
       before_cursor = binary_part(s.value, 0, s.cursor)
 
@@ -208,19 +194,17 @@ defmodule AgentTui.Input do
           [] -> 1
         end
 
-      Ref.update(component.ref, fn st ->
-        value =
-          binary_part(st.value, 0, st.cursor - grapheme_length) <>
-            binary_part(st.value, st.cursor, byte_size(st.value) - st.cursor)
+      value =
+        binary_part(s.value, 0, s.cursor - grapheme_length) <>
+          binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor)
 
-        %{st | value: value, cursor: st.cursor - grapheme_length}
-      end)
+      %{s | value: value, cursor: s.cursor - grapheme_length}
+    else
+      s
     end
   end
 
-  defp handle_forward_delete(component) do
-    s = Component.state(component)
-
+  defp handle_forward_delete(s) do
     if s.cursor < byte_size(s.value) do
       after_cursor =
         binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor)
@@ -231,121 +215,87 @@ defmodule AgentTui.Input do
           [] -> 1
         end
 
-      Ref.update(component.ref, fn st ->
-        value =
-          binary_part(st.value, 0, st.cursor) <>
-            binary_part(
-              st.value,
-              st.cursor + grapheme_length,
-              byte_size(st.value) - st.cursor - grapheme_length
-            )
-
-        %{st | value: value}
-      end)
-    end
-  end
-
-  defp delete_to_line_start(component) do
-    s = Component.state(component)
-
-    if s.cursor > 0 do
-      Ref.update(component.ref, fn st ->
-        %{
-          st
-          | value:
-              binary_part(st.value, st.cursor, byte_size(st.value) - st.cursor),
-            cursor: 0
-        }
-      end)
-    end
-  end
-
-  defp delete_to_line_end(component) do
-    s = Component.state(component)
-
-    if s.cursor < byte_size(s.value) do
-      Ref.update(component.ref, fn st ->
-        %{st | value: binary_part(st.value, 0, st.cursor)}
-      end)
-    end
-  end
-
-  defp delete_word_backwards(component) do
-    s = Component.state(component)
-
-    if s.cursor > 0 do
-      old_cursor = s.cursor
-      move_word_backwards(component)
-      delete_from = Component.state(component).cursor
-
-      Ref.update(component.ref, fn st ->
-        value =
-          binary_part(st.value, 0, delete_from) <>
-            binary_part(st.value, old_cursor, byte_size(st.value) - old_cursor)
-
-        %{st | value: value, cursor: delete_from}
-      end)
-    end
-  end
-
-  defp delete_word_forward(component) do
-    s = Component.state(component)
-
-    if s.cursor < byte_size(s.value) do
-      old_cursor = s.cursor
-      move_word_forwards(component)
-      delete_to = Component.state(component).cursor
-
-      Ref.update(component.ref, fn st ->
-        value =
-          binary_part(st.value, 0, old_cursor) <>
-            binary_part(st.value, delete_to, byte_size(st.value) - delete_to)
-
-        %{st | value: value}
-      end)
-    end
-  end
-
-  defp move_word_backwards(component) do
-    s = Component.state(component)
-
-    if s.cursor > 0 do
-      Ref.update(component.ref, fn st ->
-        %{st | cursor: WordNavigation.find_word_backward(st.value, st.cursor)}
-      end)
-    end
-  end
-
-  defp move_word_forwards(component) do
-    s = Component.state(component)
-
-    if s.cursor < byte_size(s.value) do
-      Ref.update(component.ref, fn st ->
-        %{st | cursor: WordNavigation.find_word_forward(st.value, st.cursor)}
-      end)
-    end
-  end
-
-  defp handle_paste(component, pasted_text) do
-    clean_text = String.replace(pasted_text, ["\r", "\n", "\t"], "    ")
-
-    Ref.update(component.ref, fn s ->
       value =
         binary_part(s.value, 0, s.cursor) <>
-          clean_text <>
-          binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor)
+          binary_part(
+            s.value,
+            s.cursor + grapheme_length,
+            byte_size(s.value) - s.cursor - grapheme_length
+          )
 
-      %{s | value: value, cursor: s.cursor + byte_size(clean_text)}
-    end)
+      %{s | value: value}
+    else
+      s
+    end
   end
 
-  def render(component, width) do
-    s = Component.state(component)
+  defp delete_to_line_start(s) do
+    if s.cursor > 0 do
+      %{
+        s
+        | value: binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor),
+          cursor: 0
+      }
+    else
+      s
+    end
+  end
+
+  defp delete_to_line_end(s) do
+    if s.cursor < byte_size(s.value) do
+      %{s | value: binary_part(s.value, 0, s.cursor)}
+    else
+      s
+    end
+  end
+
+  defp delete_word_backwards(s) do
+    if s.cursor > 0 do
+      old_cursor = s.cursor
+      delete_from = WordNavigation.find_word_backward(s.value, s.cursor)
+
+      value =
+        binary_part(s.value, 0, delete_from) <>
+          binary_part(s.value, old_cursor, byte_size(s.value) - old_cursor)
+
+      %{s | value: value, cursor: delete_from}
+    else
+      s
+    end
+  end
+
+  defp delete_word_forward(s) do
+    if s.cursor < byte_size(s.value) do
+      old_cursor = s.cursor
+      delete_to = WordNavigation.find_word_forward(s.value, s.cursor)
+
+      value =
+        binary_part(s.value, 0, old_cursor) <>
+          binary_part(s.value, delete_to, byte_size(s.value) - delete_to)
+
+      %{s | value: value}
+    else
+      s
+    end
+  end
+
+  defp handle_paste(s, pasted_text) do
+    clean_text = String.replace(pasted_text, ["\r", "\n", "\t"], "    ")
+
+    value =
+      binary_part(s.value, 0, s.cursor) <>
+        clean_text <>
+        binary_part(s.value, s.cursor, byte_size(s.value) - s.cursor)
+
+    %{s | value: value, cursor: s.cursor + byte_size(clean_text)}
+  end
+
+  def render(s, width, _env) do
     available_width = width - Utils.visible_width(s.prompt)
 
     cond do
       available_width <= 0 ->
-        [Utils.truncate_to_width(s.prompt, width, ellipsis: "")]
+        {[Utils.truncate_to_width(s.prompt, width, ellipsis: "")], s}
 
       s.value == "" and s.placeholder != "" ->
         placeholder_text =
@@ -374,10 +324,10 @@ defmodule AgentTui.Input do
                 max(0, available_width - Utils.visible_width(text_with_cursor))
               )
 
-            [s.prompt <> text_with_cursor <> padding]
+            {[s.prompt <> text_with_cursor <> padding], s}
 
           [] ->
-            [s.prompt]
+            {[s.prompt], s}
         end
 
       true ->
@@ -465,7 +415,7 @@ defmodule AgentTui.Input do
         padding =
           String.duplicate(" ", max(0, available_width - visual_length))
 
-        [s.prompt <> text_with_cursor <> padding]
+        {[s.prompt <> text_with_cursor <> padding], s}
     end
   end
 end

@@ -1,31 +1,38 @@
 defmodule AgentTui.Editor do
-  alias AgentTui.{Component, Keybindings, Keys, Ref, Tui, Utils, WordNavigation}
+  alias AgentTui.{
+    Component,
+    Keybindings,
+    Keys,
+    Markdown,
+    Tui,
+    Utils,
+    WordNavigation
+  }
 
   defmodule TextChunk do
-    @enforce_keys [:tc_text, :tc_start_index, :tc_end_index]
-    defstruct [:tc_text, :tc_start_index, :tc_end_index]
+    @enforce_keys [:text, :start_index, :end_index]
+    defstruct [:text, :start_index, :end_index]
   end
 
   defmodule LayoutLine do
-    @enforce_keys [:ll_text, :ll_has_cursor, :ll_cursor_pos]
-    defstruct [:ll_text, :ll_has_cursor, :ll_cursor_pos]
+    @enforce_keys [:text, :has_cursor, :cursor_pos]
+    defstruct [:text, :has_cursor, :cursor_pos]
   end
 
   defmodule VisualLine do
-    @enforce_keys [:vl_logical_line, :vl_start_col, :vl_length]
-    defstruct [:vl_logical_line, :vl_start_col, :vl_length]
+    @enforce_keys [:logical_line, :start_col, :length]
+    defstruct [:logical_line, :start_col, :length]
   end
 
   defmodule EditorTheme do
-    @enforce_keys [:et_border_color]
-    defstruct [:et_border_color]
+    @enforce_keys [:border_color]
+    defstruct [:border_color]
   end
 
-  defstruct tui: nil,
-            theme: nil,
-            es_lines: [""],
-            es_cursor_line: 0,
-            es_cursor_col: 0,
+  defstruct theme: nil,
+            lines: [""],
+            cursor_line: 0,
+            cursor_col: 0,
             placeholder: "",
             focused: false,
             padding_x: 0,
@@ -45,53 +52,53 @@ defmodule AgentTui.Editor do
   @paste_start "\e[200~"
   @paste_end "\e[201~"
 
-  def new(tui, %EditorTheme{} = theme, opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{
-      tui: tui,
-      theme: theme,
+  def init(opts) do
+    %__MODULE__{
+      theme: Keyword.fetch!(opts, :theme),
       padding_x: Keyword.get(opts, :padding_x, 0),
       show_borders: Keyword.get(opts, :show_borders, true),
       placeholder: Keyword.get(opts, :placeholder, "")
-    })
+    }
+  end
+
+  def new(tui, %EditorTheme{} = theme, opts \\ []) do
+    Tui.register(tui, __MODULE__, Keyword.merge(opts, theme: theme))
   end
 
   def get_padding_x(component), do: Component.state(component).padding_x
 
-  def set_padding_x(component, padding) do
-    new_padding = max(0, padding)
-    s = Component.state(component)
-
-    if s.padding_x != new_padding do
-      Ref.update(component.ref, fn st -> %{st | padding_x: new_padding} end)
-      Tui.request_render(s.tui)
-    end
-  end
+  def set_padding_x(component, padding),
+    do: Component.update(component, &%{&1 | padding_x: max(0, padding)})
 
   def set_on_submit(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_submit: f} end)
+    do: Component.update(component, &%{&1 | on_submit: f})
 
   def set_on_change(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_change: f} end)
+    do: Component.update(component, &%{&1 | on_change: f})
 
-  def set_disable_submit(component, disabled) do
-    Ref.update(component.ref, fn s -> %{s | disable_submit: disabled} end)
-  end
+  def set_disable_submit(component, disabled),
+    do: Component.update(component, &%{&1 | disable_submit: disabled})
 
-  def set_focused(component, focused) do
-    Ref.update(component.ref, fn s -> %{s | focused: focused} end)
-  end
+  def set_focused(s, focused), do: %{s | focused: focused}
 
-  def get_text(component) do
-    Component.state(component).es_lines |> Enum.join("\n")
-  end
+  def get_text(component), do: Component.state(component) |> get_text_state()
 
-  def set_text(component, text) do
-    normalized = normalize_text(text)
-    set_text_internal(component, normalized)
+  def get_text_state(s), do: s.lines |> Enum.join("\n")
+
+  def set_text(component, text),
+    do: Component.update(component, &set_text_state(&1, text))
+
+  def set_text_state(s, text) do
+    lines = text |> normalize_text() |> String.split("\n")
+    lines = if lines == [], do: [""], else: lines
+
+    s = %{s | lines: lines, cursor_line: length(lines) - 1, scroll_offset: 0}
+    set_cursor_col(s, byte_size(get_line(s, s.cursor_line)))
   end
 
   def insert_text_at_cursor(component, text) do
-    if byte_size(text) > 0, do: insert_text_at_cursor_internal(component, text)
+    if byte_size(text) > 0,
+      do: Component.update(component, &insert_text_at_cursor_state(&1, text))
   end
 
   def indexed_graphemes(line) do
@@ -108,18 +115,12 @@ defmodule AgentTui.Editor do
 
   def word_wrap_line(line, max_width) do
     if line == "" or max_width <= 0 do
-      [%TextChunk{tc_text: "", tc_start_index: 0, tc_end_index: 0}]
+      [%TextChunk{text: "", start_index: 0, end_index: 0}]
     else
       line_width = Utils.visible_width(line)
 
       if line_width <= max_width do
-        [
-          %TextChunk{
-            tc_text: line,
-            tc_start_index: 0,
-            tc_end_index: byte_size(line)
-          }
-        ]
+        [%TextChunk{text: line, start_index: 0, end_index: byte_size(line)}]
       else
         segments = indexed_graphemes(line)
         wrap_loop(segments, line, max_width, [], 0, 0, -1, 0)
@@ -138,9 +139,9 @@ defmodule AgentTui.Editor do
          _opp_w
        ) do
     chunk = %TextChunk{
-      tc_text: binary_part(line, chunk_start, byte_size(line) - chunk_start),
-      tc_start_index: chunk_start,
-      tc_end_index: byte_size(line)
+      text: binary_part(line, chunk_start, byte_size(line) - chunk_start),
+      start_index: chunk_start,
+      end_index: byte_size(line)
     }
 
     Enum.reverse([chunk | chunks])
@@ -164,19 +165,18 @@ defmodule AgentTui.Editor do
         if wrap_opp_index >= 0 and
              current_width - wrap_opp_width + g_width <= max_width do
           chunk = %TextChunk{
-            tc_text:
-              binary_part(line, chunk_start, wrap_opp_index - chunk_start),
-            tc_start_index: chunk_start,
-            tc_end_index: wrap_opp_index
+            text: binary_part(line, chunk_start, wrap_opp_index - chunk_start),
+            start_index: chunk_start,
+            end_index: wrap_opp_index
           }
 
           {[chunk | chunks], wrap_opp_index, current_width - wrap_opp_width, -1}
         else
           if chunk_start < char_index do
             chunk = %TextChunk{
-              tc_text: binary_part(line, chunk_start, char_index - chunk_start),
-              tc_start_index: chunk_start,
-              tc_end_index: char_index
+              text: binary_part(line, chunk_start, char_index - chunk_start),
+              start_index: chunk_start,
+              end_index: char_index
             }
 
             {[chunk | chunks], char_index, 0, -1}
@@ -233,15 +233,15 @@ defmodule AgentTui.Editor do
     if label_width + 2 <= available_width do
       left_width = div(available_width - label_width, 2)
 
-      Tui.repeat("─", left_width) <>
+      String.duplicate("─", left_width) <>
         label <>
-        Tui.repeat("─", available_width - left_width - label_width)
+        String.duplicate("─", available_width - left_width - label_width)
     else
       indicator = "─── #{direction} #{hidden_line_count} more "
       remaining = available_width - Utils.visible_width(indicator)
 
       if remaining >= 0 do
-        indicator <> Tui.repeat("─", remaining)
+        indicator <> String.duplicate("─", remaining)
       else
         ellipsis = binary_part("...", 0, min(3, available_width))
         indicator_width = available_width - Utils.visible_width(ellipsis)
@@ -252,25 +252,22 @@ defmodule AgentTui.Editor do
     end
   end
 
-  def handle_input(component, data) do
-    case handle_jump_mode(component, data) do
-      :handled -> :ok
-      :cont -> handle_input_main(component, data)
+  def handle_input(s, data, env) do
+    case handle_jump_mode(s, data) do
+      {s, :handled} -> s
+      {s, :cont} -> handle_input_main(s, data, env)
     end
   end
 
-  defp handle_jump_mode(component, data) do
-    s = Component.state(component)
-
+  defp handle_jump_mode(s, data) do
     case s.jump_mode do
       nil ->
-        :cont
+        {s, :cont}
 
       direction ->
         if Keybindings.matches(data, "tui.editor.jumpForward") or
              Keybindings.matches(data, "tui.editor.jumpBackward") do
-          Ref.update(component.ref, fn st -> %{st | jump_mode: nil} end)
-          :handled
+          {%{s | jump_mode: nil}, :handled}
         else
           printable =
             case Keys.decode_printable_key(data) do
@@ -285,39 +282,34 @@ defmodule AgentTui.Editor do
 
           case printable do
             nil ->
-              Ref.update(component.ref, fn st -> %{st | jump_mode: nil} end)
-              :cont
+              {%{s | jump_mode: nil}, :cont}
 
             p ->
-              jump_to_char(component, p, direction)
-              :handled
+              {jump_to_char(s, p, direction), :handled}
           end
         end
     end
   end
 
-  defp handle_input_main(component, data) do
-    data =
-      if Tui.find_sub(data, @paste_start, 0) do
-        Ref.update(component.ref, fn s ->
-          %{s | is_in_paste: true, paste_buffer: ""}
-        end)
-
-        Tui.remove_all(data, @paste_start)
+  defp handle_input_main(s, data, env) do
+    {s, data} =
+      if Markdown.find_sub(data, @paste_start, 0) do
+        {%{s | is_in_paste: true, paste_buffer: ""},
+         String.replace(data, @paste_start, "")}
       else
-        data
+        {s, data}
       end
-
-    s = Component.state(component)
 
     if s.is_in_paste do
       paste_buffer = s.paste_buffer <> data
 
-      if end_index = Tui.find_sub(paste_buffer, @paste_end, 0) do
+      if end_index = Markdown.find_sub(paste_buffer, @paste_end, 0) do
         paste_content = binary_part(paste_buffer, 0, end_index)
 
-        if byte_size(paste_content) > 0,
-          do: handle_paste(component, paste_content)
+        s =
+          if byte_size(paste_content) > 0,
+            do: handle_paste(s, paste_content),
+            else: s
 
         remaining =
           binary_part(
@@ -326,126 +318,125 @@ defmodule AgentTui.Editor do
             byte_size(paste_buffer) - end_index - byte_size(@paste_end)
           )
 
-        Ref.update(component.ref, fn st ->
-          %{st | is_in_paste: false, paste_buffer: ""}
-        end)
+        s = %{s | is_in_paste: false, paste_buffer: ""}
 
-        if byte_size(remaining) > 0, do: handle_input(component, remaining)
+        if byte_size(remaining) > 0,
+          do: handle_input(s, remaining, env),
+          else: s
       else
-        Ref.update(component.ref, fn st ->
-          %{st | paste_buffer: paste_buffer}
-        end)
+        %{s | paste_buffer: paste_buffer}
       end
     else
-      handle_input_dispatch(component, data)
+      handle_input_dispatch(s, data, env)
     end
-
-    :ok
   end
 
-  defp handle_input_dispatch(component, data) do
-    s = Component.state(component)
-
+  defp handle_input_dispatch(s, data, env) do
     cond do
       Keybindings.matches(data, "tui.input.copy") ->
-        :ok
+        s
 
       Keybindings.matches(data, "tui.editor.deleteToLineEnd") ->
-        delete_to_end_of_line(component)
+        s |> delete_to_end_of_line() |> notify_change()
 
       Keybindings.matches(data, "tui.editor.deleteToLineStart") ->
-        delete_to_start_of_line(component)
+        s |> delete_to_start_of_line() |> notify_change()
 
       Keybindings.matches(data, "tui.editor.deleteWordBackward") ->
-        delete_word_backwards(component)
+        s |> delete_word_backwards() |> notify_change()
 
       Keybindings.matches(data, "tui.editor.deleteWordForward") ->
-        delete_word_forward(component)
+        s |> delete_word_forward() |> notify_change()
 
       Keybindings.matches(data, "tui.editor.deleteCharBackward") or
           Keys.matches_key(data, "shift+backspace") ->
-        handle_backspace(component)
+        s |> handle_backspace() |> notify_change()
 
       Keybindings.matches(data, "tui.editor.deleteCharForward") or
           Keys.matches_key(data, "shift+delete") ->
-        handle_forward_delete(component)
+        s |> handle_forward_delete() |> notify_change()
 
       Keybindings.matches(data, "tui.editor.cursorLineStart") ->
-        move_to_line_start(component)
+        move_to_line_start(s)
 
       Keybindings.matches(data, "tui.editor.cursorLineEnd") ->
-        move_to_line_end(component)
+        move_to_line_end(s)
 
       Keybindings.matches(data, "tui.editor.cursorWordLeft") ->
-        move_word_backwards(component)
+        move_word_backwards(s)
 
       Keybindings.matches(data, "tui.editor.cursorWordRight") ->
-        move_word_forwards(component)
+        move_word_forwards(s)
 
       is_new_line_input(data) ->
-        add_new_line(component)
+        s |> add_new_line() |> notify_change()
 
       Keybindings.matches(data, "tui.input.submit") ->
-        unless s.disable_submit do
-          current_line = get_line(s, s.es_cursor_line)
+        if s.disable_submit do
+          s
+        else
+          current_line = get_line(s, s.cursor_line)
 
-          if s.es_cursor_col > 0 and
-               :binary.at(current_line, s.es_cursor_col - 1) == ?\\ do
-            handle_backspace(component)
-            add_new_line(component)
+          if s.cursor_col > 0 and
+               :binary.at(current_line, s.cursor_col - 1) == ?\\ do
+            s
+            |> handle_backspace()
+            |> notify_change()
+            |> add_new_line()
+            |> notify_change()
           else
-            submit_value(component)
+            submit_value(s)
           end
         end
 
       Keybindings.matches(data, "tui.editor.cursorUp") ->
-        if is_on_first_visual_line(component) do
-          unless is_editor_empty(s) or s.es_cursor_col == 0,
-            do: move_to_line_start(component)
+        if is_on_first_visual_line(s) do
+          if is_editor_empty(s) or s.cursor_col == 0,
+            do: s,
+            else: move_to_line_start(s)
         else
-          move_cursor(component, -1, 0)
+          move_cursor(s, -1, 0)
         end
 
       Keybindings.matches(data, "tui.editor.cursorDown") ->
-        if is_on_last_visual_line(component) do
-          move_to_line_end(component)
+        if is_on_last_visual_line(s) do
+          move_to_line_end(s)
         else
-          move_cursor(component, 1, 0)
+          move_cursor(s, 1, 0)
         end
 
       Keybindings.matches(data, "tui.editor.cursorRight") ->
-        move_cursor(component, 0, 1)
+        move_cursor(s, 0, 1)
 
       Keybindings.matches(data, "tui.editor.cursorLeft") ->
-        move_cursor(component, 0, -1)
+        move_cursor(s, 0, -1)
 
       Keybindings.matches(data, "tui.editor.pageUp") ->
-        page_scroll(component, -1)
+        page_scroll(s, -1, env)
 
       Keybindings.matches(data, "tui.editor.pageDown") ->
-        page_scroll(component, 1)
+        page_scroll(s, 1, env)
 
       Keybindings.matches(data, "tui.editor.jumpForward") ->
-        Ref.update(component.ref, fn st -> %{st | jump_mode: :forward} end)
+        %{s | jump_mode: :forward}
 
       Keybindings.matches(data, "tui.editor.jumpBackward") ->
-        Ref.update(component.ref, fn st -> %{st | jump_mode: :backward} end)
+        %{s | jump_mode: :backward}
 
       Keys.matches_key(data, "shift+space") ->
-        insert_character(component, " ")
+        s |> insert_character(" ") |> notify_change()
 
       true ->
         case Keys.decode_printable_key(data) do
           nil ->
             if byte_size(data) > 0 and :binary.at(data, 0) >= 32,
-              do: insert_character(component, data)
+              do: s |> insert_character(data) |> notify_change(),
+              else: s
 
           printable ->
-            insert_character(component, printable)
+            s |> insert_character(printable) |> notify_change()
         end
     end
-
-    :ok
   end
 
   defp is_new_line_input(data) do
@@ -459,43 +450,39 @@ defmodule AgentTui.Editor do
   end
 
   defp get_line(s, i) do
-    if i >= 0 and i < length(s.es_lines), do: Enum.at(s.es_lines, i), else: ""
+    if i >= 0 and i < length(s.lines), do: Enum.at(s.lines, i), else: ""
   end
 
-  defp notify_change(component) do
-    s = Component.state(component)
-
+  defp notify_change(s) do
     case s.on_change do
-      f when is_function(f) -> f.(get_text(component))
+      f when is_function(f) -> f.(get_text_state(s))
       nil -> :ok
     end
+
+    s
   end
 
-  defp is_editor_empty(s), do: length(s.es_lines) == 1 and hd(s.es_lines) == ""
+  defp is_editor_empty(s), do: length(s.lines) == 1 and hd(s.lines) == ""
 
-  defp insert_character(component, char) do
-    Ref.update(component.ref, fn s ->
-      line = get_line(s, s.es_cursor_line)
-      before = binary_part(line, 0, s.es_cursor_col)
+  defp insert_character(s, char) do
+    line = get_line(s, s.cursor_line)
+    before = binary_part(line, 0, s.cursor_col)
 
-      after_part =
-        binary_part(line, s.es_cursor_col, byte_size(line) - s.es_cursor_col)
+    after_part =
+      binary_part(line, s.cursor_col, byte_size(line) - s.cursor_col)
 
-      lines =
-        List.replace_at(
-          s.es_lines,
-          s.es_cursor_line,
-          before <> char <> after_part
-        )
+    lines =
+      List.replace_at(
+        s.lines,
+        s.cursor_line,
+        before <> char <> after_part
+      )
 
-      s = %{s | es_lines: lines}
-      set_cursor_col(s, s.es_cursor_col + byte_size(char))
-    end)
-
-    notify_change(component)
+    s = %{s | lines: lines}
+    set_cursor_col(s, s.cursor_col + byte_size(char))
   end
 
-  defp handle_paste(component, pasted_text) do
+  defp handle_paste(s, pasted_text) do
     clean_text = normalize_text(pasted_text)
 
     filtered_text =
@@ -506,16 +493,14 @@ defmodule AgentTui.Editor do
       end)
       |> IO.iodata_to_binary()
 
-    s = Component.state(component)
-
     filtered_text =
       if byte_size(filtered_text) > 0 and
            :binary.at(filtered_text, 0) in [?/, ?~, ?.] do
-        current_line = get_line(s, s.es_cursor_line)
+        current_line = get_line(s, s.cursor_line)
 
         char_before_cursor =
-          if s.es_cursor_col > 0,
-            do: :binary.at(current_line, s.es_cursor_col - 1),
+          if s.cursor_col > 0,
+            do: :binary.at(current_line, s.cursor_col - 1),
             else: nil
 
         case char_before_cursor do
@@ -532,400 +517,312 @@ defmodule AgentTui.Editor do
         filtered_text
       end
 
-    insert_text_at_cursor_internal(component, filtered_text)
+    insert_text_at_cursor_state(s, filtered_text)
   end
 
-  defp add_new_line(component) do
-    Ref.update(component.ref, fn s ->
-      current_line = get_line(s, s.es_cursor_line)
-      before = binary_part(current_line, 0, s.es_cursor_col)
+  defp add_new_line(s) do
+    current_line = get_line(s, s.cursor_line)
+    before = binary_part(current_line, 0, s.cursor_col)
+
+    after_part =
+      binary_part(
+        current_line,
+        s.cursor_col,
+        byte_size(current_line) - s.cursor_col
+      )
+
+    lines = List.replace_at(s.lines, s.cursor_line, before)
+    lines = List.insert_at(lines, s.cursor_line + 1, after_part)
+    s = %{s | lines: lines, cursor_line: s.cursor_line + 1}
+    set_cursor_col(s, 0)
+  end
+
+  defp submit_value(s) do
+    result = get_text_state(s) |> String.trim()
+
+    s = %{s | lines: [""], cursor_line: 0, cursor_col: 0, scroll_offset: 0}
+    s = notify_change(s)
+
+    case s.on_submit do
+      f when is_function(f) -> f.(result)
+      nil -> :ok
+    end
+
+    s
+  end
+
+  defp handle_backspace(s) do
+    if s.cursor_col > 0 do
+      line = get_line(s, s.cursor_line)
+      before_cursor = binary_part(line, 0, s.cursor_col)
+
+      grapheme_length =
+        case Enum.reverse(Utils.graphemes(before_cursor)) do
+          [last_grapheme | _] -> byte_size(last_grapheme)
+          [] -> 1
+        end
+
+      before = binary_part(line, 0, s.cursor_col - grapheme_length)
+
+      after_part =
+        binary_part(line, s.cursor_col, byte_size(line) - s.cursor_col)
+
+      lines =
+        List.replace_at(s.lines, s.cursor_line, before <> after_part)
+
+      set_cursor_col(%{s | lines: lines}, s.cursor_col - grapheme_length)
+    else
+      if s.cursor_line > 0 do
+        current_line = get_line(s, s.cursor_line)
+        previous_line = get_line(s, s.cursor_line - 1)
+
+        lines =
+          s.lines
+          |> List.replace_at(s.cursor_line - 1, previous_line <> current_line)
+          |> List.delete_at(s.cursor_line)
+
+        s = %{s | lines: lines, cursor_line: s.cursor_line - 1}
+        set_cursor_col(s, byte_size(previous_line))
+      else
+        s
+      end
+    end
+  end
+
+  defp handle_forward_delete(s) do
+    current_line = get_line(s, s.cursor_line)
+
+    if s.cursor_col < byte_size(current_line) do
+      after_cursor =
+        binary_part(
+          current_line,
+          s.cursor_col,
+          byte_size(current_line) - s.cursor_col
+        )
+
+      grapheme_length =
+        case Utils.graphemes(after_cursor) do
+          [first_grapheme | _] -> byte_size(first_grapheme)
+          [] -> 1
+        end
+
+      before = binary_part(current_line, 0, s.cursor_col)
 
       after_part =
         binary_part(
           current_line,
-          s.es_cursor_col,
-          byte_size(current_line) - s.es_cursor_col
+          s.cursor_col + grapheme_length,
+          byte_size(current_line) - s.cursor_col - grapheme_length
         )
 
-      lines =
-        List.replace_at(
-          s.es_lines,
-          s.es_cursor_line,
-          before
-        )
-
-      lines = List.insert_at(lines, s.es_cursor_line + 1, after_part)
-      s = %{s | es_lines: lines, es_cursor_line: s.es_cursor_line + 1}
-      set_cursor_col(s, 0)
-    end)
-
-    notify_change(component)
-  end
-
-  defp submit_value(component) do
-    result = get_text(component) |> String.trim()
-
-    Ref.update(component.ref, fn s ->
       %{
         s
-        | es_lines: [""],
-          es_cursor_line: 0,
-          es_cursor_col: 0,
-          scroll_offset: 0
+        | lines: List.replace_at(s.lines, s.cursor_line, before <> after_part)
       }
-    end)
-
-    notify_change(component)
-
-    case Component.state(component).on_submit do
-      f when is_function(f) -> f.(result)
-      nil -> :ok
-    end
-  end
-
-  defp handle_backspace(component) do
-    Ref.update(component.ref, fn s ->
-      if s.es_cursor_col > 0 do
-        line = get_line(s, s.es_cursor_line)
-        before_cursor = binary_part(line, 0, s.es_cursor_col)
-
-        grapheme_length =
-          case Enum.reverse(Utils.graphemes(before_cursor)) do
-            [last_grapheme | _] -> byte_size(last_grapheme)
-            [] -> 1
-          end
-
-        before = binary_part(line, 0, s.es_cursor_col - grapheme_length)
-
-        after_part =
-          binary_part(line, s.es_cursor_col, byte_size(line) - s.es_cursor_col)
+    else
+      if s.cursor_line < length(s.lines) - 1 do
+        next_line = get_line(s, s.cursor_line + 1)
 
         lines =
-          List.replace_at(s.es_lines, s.es_cursor_line, before <> after_part)
+          s.lines
+          |> List.replace_at(s.cursor_line, current_line <> next_line)
+          |> List.delete_at(s.cursor_line + 1)
 
-        set_cursor_col(
-          %{s | es_lines: lines},
-          s.es_cursor_col - grapheme_length
-        )
+        %{s | lines: lines}
       else
-        if s.es_cursor_line > 0 do
-          current_line = get_line(s, s.es_cursor_line)
-          previous_line = get_line(s, s.es_cursor_line - 1)
-
-          lines =
-            s.es_lines
-            |> List.replace_at(
-              s.es_cursor_line - 1,
-              previous_line <> current_line
-            )
-            |> List.delete_at(s.es_cursor_line)
-
-          s = %{s | es_lines: lines, es_cursor_line: s.es_cursor_line - 1}
-          set_cursor_col(s, byte_size(previous_line))
-        else
-          s
-        end
+        s
       end
-    end)
-
-    notify_change(component)
-  end
-
-  defp handle_forward_delete(component) do
-    Ref.update(component.ref, fn s ->
-      current_line = get_line(s, s.es_cursor_line)
-
-      if s.es_cursor_col < byte_size(current_line) do
-        after_cursor =
-          binary_part(
-            current_line,
-            s.es_cursor_col,
-            byte_size(current_line) - s.es_cursor_col
-          )
-
-        grapheme_length =
-          case Utils.graphemes(after_cursor) do
-            [first_grapheme | _] -> byte_size(first_grapheme)
-            [] -> 1
-          end
-
-        before = binary_part(current_line, 0, s.es_cursor_col)
-
-        after_part =
-          binary_part(
-            current_line,
-            s.es_cursor_col + grapheme_length,
-            byte_size(current_line) - s.es_cursor_col - grapheme_length
-          )
-
-        %{
-          s
-          | es_lines:
-              List.replace_at(
-                s.es_lines,
-                s.es_cursor_line,
-                before <> after_part
-              )
-        }
-      else
-        if s.es_cursor_line < length(s.es_lines) - 1 do
-          next_line = get_line(s, s.es_cursor_line + 1)
-
-          lines =
-            s.es_lines
-            |> List.replace_at(s.es_cursor_line, current_line <> next_line)
-            |> List.delete_at(s.es_cursor_line + 1)
-
-          %{s | es_lines: lines}
-        else
-          s
-        end
-      end
-    end)
-
-    notify_change(component)
+    end
   end
 
   defp set_cursor_col(s, col) do
     %{
       s
-      | es_cursor_col: col,
+      | cursor_col: col,
         preferred_visual_col: nil,
         snapped_from_cursor_col: nil
     }
   end
 
-  defp move_to_line_start(component) do
-    Ref.update(component.ref, fn s -> set_cursor_col(s, 0) end)
-  end
+  defp move_to_line_start(s), do: set_cursor_col(s, 0)
 
-  defp move_to_line_end(component) do
-    Ref.update(component.ref, fn s ->
-      set_cursor_col(s, byte_size(get_line(s, s.es_cursor_line)))
-    end)
-  end
+  defp move_to_line_end(s),
+    do: set_cursor_col(s, byte_size(get_line(s, s.cursor_line)))
 
-  defp delete_to_start_of_line(component) do
-    Ref.update(component.ref, fn s ->
-      current_line = get_line(s, s.es_cursor_line)
+  defp delete_to_start_of_line(s) do
+    current_line = get_line(s, s.cursor_line)
 
-      if s.es_cursor_col > 0 do
+    if s.cursor_col > 0 do
+      lines =
+        List.replace_at(
+          s.lines,
+          s.cursor_line,
+          binary_part(
+            current_line,
+            s.cursor_col,
+            byte_size(current_line) - s.cursor_col
+          )
+        )
+
+      set_cursor_col(%{s | lines: lines}, 0)
+    else
+      if s.cursor_line > 0 do
+        previous_line = get_line(s, s.cursor_line - 1)
+
         lines =
-          List.replace_at(
-            s.es_lines,
-            s.es_cursor_line,
+          s.lines
+          |> List.replace_at(s.cursor_line - 1, previous_line <> current_line)
+          |> List.delete_at(s.cursor_line)
+
+        s = %{s | lines: lines, cursor_line: s.cursor_line - 1}
+        set_cursor_col(s, byte_size(previous_line))
+      else
+        s
+      end
+    end
+  end
+
+  defp delete_to_end_of_line(s) do
+    current_line = get_line(s, s.cursor_line)
+
+    if s.cursor_col < byte_size(current_line) do
+      lines =
+        List.replace_at(
+          s.lines,
+          s.cursor_line,
+          binary_part(current_line, 0, s.cursor_col)
+        )
+
+      %{s | lines: lines}
+    else
+      if s.cursor_line < length(s.lines) - 1 do
+        next_line = get_line(s, s.cursor_line + 1)
+
+        lines =
+          s.lines
+          |> List.replace_at(s.cursor_line, current_line <> next_line)
+          |> List.delete_at(s.cursor_line + 1)
+
+        %{s | lines: lines}
+      else
+        s
+      end
+    end
+  end
+
+  defp delete_word_backwards(s) do
+    if s.cursor_col == 0 do
+      if s.cursor_line > 0 do
+        current_line = get_line(s, s.cursor_line)
+        previous_line = get_line(s, s.cursor_line - 1)
+
+        lines =
+          s.lines
+          |> List.replace_at(s.cursor_line - 1, previous_line <> current_line)
+          |> List.delete_at(s.cursor_line)
+
+        s = %{s | lines: lines, cursor_line: s.cursor_line - 1}
+        set_cursor_col(s, byte_size(previous_line))
+      else
+        s
+      end
+    else
+      delete_from =
+        WordNavigation.find_word_backward(
+          get_line(s, s.cursor_line),
+          s.cursor_col
+        )
+
+      current_line = get_line(s, s.cursor_line)
+
+      lines =
+        List.replace_at(
+          s.lines,
+          s.cursor_line,
+          binary_part(current_line, 0, delete_from) <>
             binary_part(
               current_line,
-              s.es_cursor_col,
-              byte_size(current_line) - s.es_cursor_col
+              s.cursor_col,
+              byte_size(current_line) - s.cursor_col
             )
-          )
+        )
 
-        set_cursor_col(%{s | es_lines: lines}, 0)
-      else
-        if s.es_cursor_line > 0 do
-          previous_line = get_line(s, s.es_cursor_line - 1)
-
-          lines =
-            s.es_lines
-            |> List.replace_at(
-              s.es_cursor_line - 1,
-              previous_line <> current_line
-            )
-            |> List.delete_at(s.es_cursor_line)
-
-          s = %{s | es_lines: lines, es_cursor_line: s.es_cursor_line - 1}
-          set_cursor_col(s, byte_size(previous_line))
-        else
-          s
-        end
-      end
-    end)
-
-    notify_change(component)
-  end
-
-  defp delete_to_end_of_line(component) do
-    Ref.update(component.ref, fn s ->
-      current_line = get_line(s, s.es_cursor_line)
-
-      if s.es_cursor_col < byte_size(current_line) do
-        lines =
-          List.replace_at(
-            s.es_lines,
-            s.es_cursor_line,
-            binary_part(current_line, 0, s.es_cursor_col)
-          )
-
-        %{s | es_lines: lines}
-      else
-        if s.es_cursor_line < length(s.es_lines) - 1 do
-          next_line = get_line(s, s.es_cursor_line + 1)
-
-          lines =
-            s.es_lines
-            |> List.replace_at(s.es_cursor_line, current_line <> next_line)
-            |> List.delete_at(s.es_cursor_line + 1)
-
-          %{s | es_lines: lines}
-        else
-          s
-        end
-      end
-    end)
-
-    notify_change(component)
-  end
-
-  defp delete_word_backwards(component) do
-    s = Component.state(component)
-
-    if s.es_cursor_col == 0 do
-      if s.es_cursor_line > 0 do
-        Ref.update(component.ref, fn st ->
-          current_line = get_line(st, st.es_cursor_line)
-          previous_line = get_line(st, st.es_cursor_line - 1)
-
-          lines =
-            st.es_lines
-            |> List.replace_at(
-              st.es_cursor_line - 1,
-              previous_line <> current_line
-            )
-            |> List.delete_at(st.es_cursor_line)
-
-          st = %{st | es_lines: lines, es_cursor_line: st.es_cursor_line - 1}
-          set_cursor_col(st, byte_size(previous_line))
-        end)
-
-        notify_change(component)
-      end
-    else
-      move_word_backwards(component)
-      delete_from = Component.state(component).es_cursor_col
-
-      Ref.update(component.ref, fn st ->
-        current_line = get_line(st, st.es_cursor_line)
-
-        lines =
-          List.replace_at(
-            st.es_lines,
-            st.es_cursor_line,
-            binary_part(current_line, 0, delete_from) <>
-              binary_part(
-                current_line,
-                st.es_cursor_col,
-                byte_size(current_line) - st.es_cursor_col
-              )
-          )
-
-        set_cursor_col(%{st | es_lines: lines}, delete_from)
-      end)
-
-      notify_change(component)
+      set_cursor_col(%{s | lines: lines}, delete_from)
     end
   end
 
-  defp delete_word_forward(component) do
-    s = Component.state(component)
-    current_line = get_line(s, s.es_cursor_line)
+  defp delete_word_forward(s) do
+    current_line = get_line(s, s.cursor_line)
 
-    if s.es_cursor_col >= byte_size(current_line) do
-      if s.es_cursor_line < length(s.es_lines) - 1 do
-        Ref.update(component.ref, fn st ->
-          current_line = get_line(st, st.es_cursor_line)
-          next_line = get_line(st, st.es_cursor_line + 1)
-
-          lines =
-            st.es_lines
-            |> List.replace_at(st.es_cursor_line, current_line <> next_line)
-            |> List.delete_at(st.es_cursor_line + 1)
-
-          %{st | es_lines: lines}
-        end)
-
-        notify_change(component)
-      end
-    else
-      move_word_forwards(component)
-      delete_to = Component.state(component).es_cursor_col
-
-      Ref.update(component.ref, fn st ->
-        current_line = get_line(st, st.es_cursor_line)
+    if s.cursor_col >= byte_size(current_line) do
+      if s.cursor_line < length(s.lines) - 1 do
+        next_line = get_line(s, s.cursor_line + 1)
 
         lines =
-          List.replace_at(
-            st.es_lines,
-            st.es_cursor_line,
-            binary_part(current_line, 0, st.es_cursor_col) <>
-              binary_part(
-                current_line,
-                delete_to,
-                byte_size(current_line) - delete_to
-              )
-          )
+          s.lines
+          |> List.replace_at(s.cursor_line, current_line <> next_line)
+          |> List.delete_at(s.cursor_line + 1)
 
-        %{st | es_lines: lines}
-      end)
+        %{s | lines: lines}
+      else
+        s
+      end
+    else
+      old_cursor_col = s.cursor_col
+      s = move_word_forwards(s)
+      delete_to = s.cursor_col
+      s = set_cursor_col(s, old_cursor_col)
 
-      notify_change(component)
+      lines =
+        List.replace_at(
+          s.lines,
+          s.cursor_line,
+          binary_part(current_line, 0, s.cursor_col) <>
+            binary_part(
+              current_line,
+              delete_to,
+              byte_size(current_line) - delete_to
+            )
+        )
+
+      %{s | lines: lines}
     end
   end
 
-  defp move_word_backwards(component) do
-    Ref.update(component.ref, fn s ->
-      current_line = get_line(s, s.es_cursor_line)
+  defp move_word_backwards(s) do
+    current_line = get_line(s, s.cursor_line)
 
-      if s.es_cursor_col == 0 do
-        if s.es_cursor_line > 0 do
-          s = %{s | es_cursor_line: s.es_cursor_line - 1}
-          set_cursor_col(s, byte_size(get_line(s, s.es_cursor_line)))
-        else
-          s
-        end
+    if s.cursor_col == 0 do
+      if s.cursor_line > 0 do
+        s = %{s | cursor_line: s.cursor_line - 1}
+        set_cursor_col(s, byte_size(get_line(s, s.cursor_line)))
       else
-        set_cursor_col(
-          s,
-          WordNavigation.find_word_backward(current_line, s.es_cursor_col)
-        )
+        s
       end
-    end)
-  end
-
-  defp move_word_forwards(component) do
-    Ref.update(component.ref, fn s ->
-      current_line = get_line(s, s.es_cursor_line)
-
-      if s.es_cursor_col >= byte_size(current_line) do
-        if s.es_cursor_line < length(s.es_lines) - 1 do
-          s = %{s | es_cursor_line: s.es_cursor_line + 1}
-          set_cursor_col(s, 0)
-        else
-          s
-        end
-      else
-        set_cursor_col(
-          s,
-          WordNavigation.find_word_forward(current_line, s.es_cursor_col)
-        )
-      end
-    end)
-  end
-
-  defp move_to_visual_line(
-         component,
-         visual_lines,
-         current_visual_line,
-         target_visual_line
-       ) do
-    Ref.update(component.ref, fn s ->
-      do_move_to_visual_line(
+    else
+      set_cursor_col(
         s,
-        visual_lines,
-        current_visual_line,
-        target_visual_line
+        WordNavigation.find_word_backward(current_line, s.cursor_col)
       )
-    end)
+    end
+  end
+
+  defp move_word_forwards(s) do
+    current_line = get_line(s, s.cursor_line)
+
+    if s.cursor_col >= byte_size(current_line) do
+      if s.cursor_line < length(s.lines) - 1 do
+        s = %{s | cursor_line: s.cursor_line + 1}
+        set_cursor_col(s, 0)
+      else
+        s
+      end
+    else
+      set_cursor_col(
+        s,
+        WordNavigation.find_word_forward(current_line, s.cursor_col)
+      )
+    end
   end
 
   defp do_move_to_visual_line(
@@ -940,38 +837,38 @@ defmodule AgentTui.Editor do
     current_visual_col =
       case s.snapped_from_cursor_col do
         nil ->
-          s.es_cursor_col - current_vl.vl_start_col
+          s.cursor_col - current_vl.start_col
 
         snapped_col ->
           vl_index =
             find_visual_line_at(
               visual_lines,
-              current_vl.vl_logical_line,
+              current_vl.logical_line,
               snapped_col
             )
 
-          snapped_col - Enum.at(visual_lines, vl_index).vl_start_col
+          snapped_col - Enum.at(visual_lines, vl_index).start_col
       end
 
     is_last_source_segment =
       current_visual_line == length(visual_lines) - 1 or
-        Enum.at(visual_lines, current_visual_line + 1).vl_logical_line !=
-          current_vl.vl_logical_line
+        Enum.at(visual_lines, current_visual_line + 1).logical_line !=
+          current_vl.logical_line
 
     source_max_visual_col =
       if is_last_source_segment,
-        do: current_vl.vl_length,
-        else: max(0, current_vl.vl_length - 1)
+        do: current_vl.length,
+        else: max(0, current_vl.length - 1)
 
     is_last_target_segment =
       target_visual_line == length(visual_lines) - 1 or
-        Enum.at(visual_lines, target_visual_line + 1).vl_logical_line !=
-          target_vl.vl_logical_line
+        Enum.at(visual_lines, target_visual_line + 1).logical_line !=
+          target_vl.logical_line
 
     target_max_visual_col =
       if is_last_target_segment,
-        do: target_vl.vl_length,
-        else: max(0, target_vl.vl_length - 1)
+        do: target_vl.length,
+        else: max(0, target_vl.length - 1)
 
     {move_to_visual_col, s} =
       compute_vertical_move_column(
@@ -981,10 +878,10 @@ defmodule AgentTui.Editor do
         target_max_visual_col
       )
 
-    s = %{s | es_cursor_line: target_vl.vl_logical_line}
-    target_col = target_vl.vl_start_col + move_to_visual_col
-    logical_line = get_line(s, target_vl.vl_logical_line)
-    s = %{s | es_cursor_col: min(target_col, byte_size(logical_line))}
+    s = %{s | cursor_line: target_vl.logical_line}
+    target_col = target_vl.start_col + move_to_visual_col
+    logical_line = get_line(s, target_vl.logical_line)
+    s = %{s | cursor_col: min(target_col, byte_size(logical_line))}
 
     segments = indexed_graphemes(logical_line)
 
@@ -1000,8 +897,8 @@ defmodule AgentTui.Editor do
 
     if continued and
          Enum.all?(segments, fn {seg_index, seg} ->
-           byte_size(seg) <= 1 or s.es_cursor_col >= seg_index + byte_size(seg) or
-             seg_index > s.es_cursor_col
+           byte_size(seg) <= 1 or s.cursor_col >= seg_index + byte_size(seg) or
+             seg_index > s.cursor_col
          end) do
       %{s | snapped_from_cursor_col: nil}
     else
@@ -1020,14 +917,14 @@ defmodule AgentTui.Editor do
          target_vl
        ) do
     cond do
-      seg_index > s.es_cursor_col ->
+      seg_index > s.cursor_col ->
         {s, true}
 
       byte_size(seg) <= 1 ->
         iterate_move_segments(s, vls, cur, tgt, rest, target_vl)
 
-      s.es_cursor_col < seg_index + byte_size(seg) ->
-        is_continuation = seg_index < target_vl.vl_start_col
+      s.cursor_col < seg_index + byte_size(seg) ->
+        is_continuation = seg_index < target_vl.start_col
         is_moving_down = tgt > cur
 
         if is_continuation and is_moving_down do
@@ -1040,8 +937,8 @@ defmodule AgentTui.Editor do
               fn i ->
                 vl = Enum.at(vls, i)
 
-                vl.vl_logical_line == target_vl.vl_logical_line and
-                  vl.vl_start_col < seg_end
+                vl.logical_line == target_vl.logical_line and
+                  vl.start_col < seg_end
               end
             )
 
@@ -1053,8 +950,8 @@ defmodule AgentTui.Editor do
         else
           s = %{
             s
-            | snapped_from_cursor_col: s.es_cursor_col,
-              es_cursor_col: seg_index
+            | snapped_from_cursor_col: s.cursor_col,
+              cursor_col: seg_index
           }
 
           {s, false}
@@ -1098,22 +995,18 @@ defmodule AgentTui.Editor do
   end
 
   defp build_visual_line_map(s, width) do
-    s.es_lines
+    s.lines
     |> Enum.with_index()
     |> Enum.reduce([], fn {line, i}, acc ->
       line_vis_width = Utils.visible_width(line)
 
       cond do
         line == "" ->
-          [%VisualLine{vl_logical_line: i, vl_start_col: 0, vl_length: 0} | acc]
+          [%VisualLine{logical_line: i, start_col: 0, length: 0} | acc]
 
         line_vis_width <= width ->
           [
-            %VisualLine{
-              vl_logical_line: i,
-              vl_start_col: 0,
-              vl_length: byte_size(line)
-            }
+            %VisualLine{logical_line: i, start_col: 0, length: byte_size(line)}
             | acc
           ]
 
@@ -1123,9 +1016,9 @@ defmodule AgentTui.Editor do
           Enum.reduce(chunks, acc, fn chunk, acc ->
             [
               %VisualLine{
-                vl_logical_line: i,
-                vl_start_col: chunk.tc_start_index,
-                vl_length: chunk.tc_end_index - chunk.tc_start_index
+                logical_line: i,
+                start_col: chunk.start_index,
+                length: chunk.end_index - chunk.start_index
               }
               | acc
             ]
@@ -1141,16 +1034,16 @@ defmodule AgentTui.Editor do
     visual_lines
     |> Enum.with_index()
     |> Enum.reduce_while(result, fn {vl, i}, result ->
-      if vl.vl_logical_line == line do
-        offset = col - vl.vl_start_col
+      if vl.logical_line == line do
+        offset = col - vl.start_col
 
         is_last_segment_of_line =
           i == length(visual_lines) - 1 or
-            Enum.at(visual_lines, i + 1).vl_logical_line != vl.vl_logical_line
+            Enum.at(visual_lines, i + 1).logical_line != vl.logical_line
 
         if offset >= 0 and
-             (offset < vl.vl_length or
-                (is_last_segment_of_line and offset == vl.vl_length)) do
+             (offset < vl.length or
+                (is_last_segment_of_line and offset == vl.length)) do
           {:halt, i}
         else
           {:cont, result}
@@ -1162,40 +1055,42 @@ defmodule AgentTui.Editor do
   end
 
   defp find_current_visual_line(s, visual_lines) do
-    find_visual_line_at(visual_lines, s.es_cursor_line, s.es_cursor_col)
+    find_visual_line_at(visual_lines, s.cursor_line, s.cursor_col)
   end
 
-  defp move_cursor(component, delta_line, delta_col) do
-    s0 = Component.state(component)
-    visual_lines = build_visual_line_map(s0, s0.last_width)
-    current_visual_line = find_current_visual_line(s0, visual_lines)
+  defp move_cursor(s, delta_line, delta_col) do
+    visual_lines = build_visual_line_map(s, s.last_width)
+    current_visual_line = find_current_visual_line(s, visual_lines)
 
-    if delta_line != 0 do
-      target_visual_line = current_visual_line + delta_line
+    s =
+      if delta_line != 0 do
+        target_visual_line = current_visual_line + delta_line
 
-      if target_visual_line >= 0 and target_visual_line < length(visual_lines) do
-        move_to_visual_line(
-          component,
-          visual_lines,
-          current_visual_line,
-          target_visual_line
-        )
+        if target_visual_line >= 0 and target_visual_line < length(visual_lines) do
+          do_move_to_visual_line(
+            s,
+            visual_lines,
+            current_visual_line,
+            target_visual_line
+          )
+        else
+          s
+        end
+      else
+        s
       end
-    end
 
     if delta_col != 0 do
-      s = Component.state(component)
-
-      current_line = get_line(s, s.es_cursor_line)
+      current_line = get_line(s, s.cursor_line)
 
       if delta_col > 0 do
         cond do
-          s.es_cursor_col < byte_size(current_line) ->
+          s.cursor_col < byte_size(current_line) ->
             after_cursor =
               binary_part(
                 current_line,
-                s.es_cursor_col,
-                byte_size(current_line) - s.es_cursor_col
+                s.cursor_col,
+                byte_size(current_line) - s.cursor_col
               )
 
             grapheme_length =
@@ -1204,25 +1099,20 @@ defmodule AgentTui.Editor do
                 [] -> 1
               end
 
-            set_cursor_col_update(component, s.es_cursor_col + grapheme_length)
+            set_cursor_col(s, s.cursor_col + grapheme_length)
 
-          s.es_cursor_line < length(s.es_lines) - 1 ->
-            Ref.update(component.ref, fn st ->
-              st = %{st | es_cursor_line: st.es_cursor_line + 1}
-              set_cursor_col(st, 0)
-            end)
+          s.cursor_line < length(s.lines) - 1 ->
+            s = %{s | cursor_line: s.cursor_line + 1}
+            set_cursor_col(s, 0)
 
           true ->
-            Ref.update(component.ref, fn st ->
-              cvl = Enum.at(visual_lines, current_visual_line)
-
-              %{st | preferred_visual_col: st.es_cursor_col - cvl.vl_start_col}
-            end)
+            cvl = Enum.at(visual_lines, current_visual_line)
+            %{s | preferred_visual_col: s.cursor_col - cvl.start_col}
         end
       else
         cond do
-          s.es_cursor_col > 0 ->
-            before_cursor = binary_part(current_line, 0, s.es_cursor_col)
+          s.cursor_col > 0 ->
+            before_cursor = binary_part(current_line, 0, s.cursor_col)
 
             grapheme_length =
               case Enum.reverse(Utils.graphemes(before_cursor)) do
@@ -1230,29 +1120,23 @@ defmodule AgentTui.Editor do
                 [] -> 1
               end
 
-            set_cursor_col_update(component, s.es_cursor_col - grapheme_length)
+            set_cursor_col(s, s.cursor_col - grapheme_length)
 
-          s.es_cursor_line > 0 ->
-            Ref.update(component.ref, fn st ->
-              st = %{st | es_cursor_line: st.es_cursor_line - 1}
-              set_cursor_col(st, byte_size(get_line(st, st.es_cursor_line)))
-            end)
+          s.cursor_line > 0 ->
+            s = %{s | cursor_line: s.cursor_line - 1}
+            set_cursor_col(s, byte_size(get_line(s, s.cursor_line)))
 
           true ->
-            :ok
+            s
         end
       end
+    else
+      s
     end
   end
 
-  defp set_cursor_col_update(component, col) do
-    Ref.update(component.ref, fn s -> set_cursor_col(s, col) end)
-  end
-
-  defp page_scroll(component, direction) do
-    s = Component.state(component)
-    terminal_rows = s.tui |> Tui.terminal() |> terminal_rows()
-    page_size = max(5, div(terminal_rows * 3, 10))
+  defp page_scroll(s, direction, env) do
+    page_size = max(5, div(env.rows * 3, 10))
     visual_lines = build_visual_line_map(s, s.last_width)
     current_visual_line = find_current_visual_line(s, visual_lines)
 
@@ -1265,38 +1149,35 @@ defmodule AgentTui.Editor do
         )
       )
 
-    move_to_visual_line(
-      component,
+    do_move_to_visual_line(
+      s,
       visual_lines,
       current_visual_line,
       target_visual_line
     )
   end
 
-  defp terminal_rows(terminal), do: AgentTui.Terminal.rows(terminal)
-
-  defp jump_to_char(component, char, direction) do
+  defp jump_to_char(s, char, direction) do
     is_forward = direction == :forward
     c = :binary.at(char, 0)
-    s = Component.state(component)
-    line_count = length(s.es_lines)
+    line_count = length(s.lines)
     end_index = if is_forward, do: line_count, else: -1
     step = if is_forward, do: 1, else: -1
 
-    jump_loop(component, s, c, is_forward, end_index, step, s.es_cursor_line)
+    jump_loop(s, c, is_forward, end_index, step, s.cursor_line)
   end
 
-  defp jump_loop(_component, _s, _c, _is_forward, end_index, _step, line_idx)
+  defp jump_loop(s, _c, _is_forward, end_index, _step, line_idx)
        when line_idx == end_index,
-       do: :ok
+       do: s
 
-  defp jump_loop(component, s, c, is_forward, end_index, step, line_idx) do
+  defp jump_loop(s, c, is_forward, end_index, step, line_idx) do
     line = get_line(s, line_idx)
-    is_current_line = line_idx == s.es_cursor_line
+    is_current_line = line_idx == s.cursor_line
 
     search_from =
       if is_current_line do
-        if is_forward, do: s.es_cursor_col + 1, else: s.es_cursor_col - 1
+        if is_forward, do: s.cursor_col + 1, else: s.cursor_col - 1
       else
         if is_forward, do: 0, else: byte_size(line) - 1
       end
@@ -1312,15 +1193,10 @@ defmodule AgentTui.Editor do
 
     case idx do
       nil ->
-        jump_loop(component, s, c, is_forward, end_index, step, line_idx + step)
+        jump_loop(s, c, is_forward, end_index, step, line_idx + step)
 
       i ->
-        Ref.update(component.ref, fn st ->
-          st = %{st | es_cursor_line: line_idx}
-          set_cursor_col(st, i)
-        end)
-
-        :ok
+        set_cursor_col(%{s | cursor_line: line_idx}, i)
     end
   end
 
@@ -1340,7 +1216,6 @@ defmodule AgentTui.Editor do
 
   defp last_index_of_char_before(s, c, before) do
     start = min(byte_size(s) - 1, before)
-
     last_loop(s, c, start)
   end
 
@@ -1353,14 +1228,12 @@ defmodule AgentTui.Editor do
     end
   end
 
-  defp is_on_first_visual_line(component) do
-    s = Component.state(component)
+  defp is_on_first_visual_line(s) do
     visual_lines = build_visual_line_map(s, s.last_width)
     find_current_visual_line(s, visual_lines) == 0
   end
 
-  defp is_on_last_visual_line(component) do
-    s = Component.state(component)
+  defp is_on_last_visual_line(s) do
     visual_lines = build_visual_line_map(s, s.last_width)
     find_current_visual_line(s, visual_lines) == length(visual_lines) - 1
   end
@@ -1371,32 +1244,32 @@ defmodule AgentTui.Editor do
     |> String.replace("\t", "    ")
   end
 
-  defp insert_text_at_cursor_internal(component, text) do
+  defp insert_text_at_cursor_state(s, text) do
     if byte_size(text) > 0 do
-      Ref.update(component.ref, fn s ->
-        normalized = normalize_text(text)
-        inserted_lines = String.split(normalized, "\n")
-        current_line = get_line(s, s.es_cursor_line)
-        before_cursor = binary_part(current_line, 0, s.es_cursor_col)
+      normalized = normalize_text(text)
+      inserted_lines = String.split(normalized, "\n")
+      current_line = get_line(s, s.cursor_line)
+      before_cursor = binary_part(current_line, 0, s.cursor_col)
 
-        after_cursor =
-          binary_part(
-            current_line,
-            s.es_cursor_col,
-            byte_size(current_line) - s.es_cursor_col
-          )
+      after_cursor =
+        binary_part(
+          current_line,
+          s.cursor_col,
+          byte_size(current_line) - s.cursor_col
+        )
 
+      s =
         if length(inserted_lines) == 1 do
           lines =
             List.replace_at(
-              s.es_lines,
-              s.es_cursor_line,
+              s.lines,
+              s.cursor_line,
               before_cursor <> normalized <> after_cursor
             )
 
           set_cursor_col(
-            %{s | es_lines: lines},
-            s.es_cursor_col + byte_size(normalized)
+            %{s | lines: lines},
+            s.cursor_col + byte_size(normalized)
           )
         else
           first_inserted = hd(inserted_lines)
@@ -1406,68 +1279,47 @@ defmodule AgentTui.Editor do
             inserted_lines |> Enum.slice(1, length(inserted_lines) - 2)
 
           lines =
-            Enum.take(s.es_lines, s.es_cursor_line) ++
+            Enum.take(s.lines, s.cursor_line) ++
               [before_cursor <> first_inserted] ++
               middle_inserted ++
               [last_inserted <> after_cursor] ++
-              Enum.drop(s.es_lines, s.es_cursor_line + 1)
+              Enum.drop(s.lines, s.cursor_line + 1)
 
           s = %{
             s
-            | es_lines: lines,
-              es_cursor_line: s.es_cursor_line + (length(inserted_lines) - 1)
+            | lines: lines,
+              cursor_line: s.cursor_line + (length(inserted_lines) - 1)
           }
 
           set_cursor_col(s, byte_size(last_inserted))
         end
-      end)
 
-      notify_change(component)
+      notify_change(s)
+    else
+      s
     end
-  end
-
-  defp set_text_internal(component, text) do
-    Ref.update(component.ref, fn s ->
-      lines = String.split(text, "\n")
-      lines = if lines == [], do: [""], else: lines
-
-      s = %{
-        s
-        | es_lines: lines,
-          es_cursor_line: length(lines) - 1,
-          scroll_offset: 0
-      }
-
-      set_cursor_col(s, byte_size(get_line(s, s.es_cursor_line)))
-    end)
-
-    notify_change(component)
   end
 
   defp layout_text(s, content_width) do
     if is_editor_empty(s) do
-      [%LayoutLine{ll_text: "", ll_has_cursor: true, ll_cursor_pos: 0}]
+      [%LayoutLine{text: "", has_cursor: true, cursor_pos: 0}]
     else
-      s.es_lines
+      s.lines
       |> Enum.with_index()
       |> Enum.reduce([], fn {line, i}, acc ->
-        is_current_line = i == s.es_cursor_line
+        is_current_line = i == s.cursor_line
         line_visible_width = Utils.visible_width(line)
 
         if line_visible_width <= content_width do
           layout_line =
             if is_current_line do
               %LayoutLine{
-                ll_text: line,
-                ll_has_cursor: true,
-                ll_cursor_pos: s.es_cursor_col
+                text: line,
+                has_cursor: true,
+                cursor_pos: s.cursor_col
               }
             else
-              %LayoutLine{
-                ll_text: line,
-                ll_has_cursor: false,
-                ll_cursor_pos: nil
-              }
+              %LayoutLine{text: line, has_cursor: false, cursor_pos: nil}
             end
 
           [layout_line | acc]
@@ -1482,19 +1334,19 @@ defmodule AgentTui.Editor do
 
             {has_cursor_in_chunk, adjusted_cursor_pos} =
               if is_current_line do
-                cursor_pos = s.es_cursor_col
+                cursor_pos = s.cursor_col
 
                 if is_last_chunk do
-                  {cursor_pos >= chunk.tc_start_index,
-                   cursor_pos - chunk.tc_start_index}
+                  {cursor_pos >= chunk.start_index,
+                   cursor_pos - chunk.start_index}
                 else
                   has_cursor =
-                    cursor_pos >= chunk.tc_start_index and
-                      cursor_pos < chunk.tc_end_index
+                    cursor_pos >= chunk.start_index and
+                      cursor_pos < chunk.end_index
 
                   if has_cursor do
-                    adjusted = cursor_pos - chunk.tc_start_index
-                    {true, min(adjusted, byte_size(chunk.tc_text))}
+                    adjusted = cursor_pos - chunk.start_index
+                    {true, min(adjusted, byte_size(chunk.text))}
                   else
                     {false, 0}
                   end
@@ -1504,9 +1356,9 @@ defmodule AgentTui.Editor do
               end
 
             layout_line = %LayoutLine{
-              ll_text: chunk.tc_text,
-              ll_has_cursor: has_cursor_in_chunk,
-              ll_cursor_pos: (has_cursor_in_chunk && adjusted_cursor_pos) || nil
+              text: chunk.text,
+              has_cursor: has_cursor_in_chunk,
+              cursor_pos: (has_cursor_in_chunk && adjusted_cursor_pos) || nil
             }
 
             [layout_line | acc]
@@ -1517,22 +1369,16 @@ defmodule AgentTui.Editor do
     end
   end
 
-  def render(component, width) do
-    s = Component.state(component)
-
-    if s.placeholder != "" and String.trim(get_text(component)) == "" do
-      do_render_placeholder(component, s, width)
+  def render(s, width, env) do
+    if s.placeholder != "" and String.trim(get_text_state(s)) == "" do
+      do_render_placeholder(s, width)
     else
-      do_render(component, s, width)
+      do_render(s, width, env)
     end
   end
 
-  defp do_render_placeholder(component, s, width) do
-    Ref.put(component.ref, %{
-      s
-      | last_width: max(1, width - 1),
-        rendered_visible_line_count: 1
-    })
+  defp do_render_placeholder(s, width) do
+    s = %{s | last_width: max(1, width - 1), rendered_visible_line_count: 1}
 
     ph = Utils.truncate_to_width(s.placeholder, width, ellipsis: "")
     marker = if s.focused, do: Tui.cursor_marker(), else: ""
@@ -1555,10 +1401,10 @@ defmodule AgentTui.Editor do
       end
 
     pad = String.duplicate(" ", max(0, width - Utils.visible_width(styled)))
-    [styled <> pad]
+    {[styled <> pad], s}
   end
 
-  defp do_render(component, s, width) do
+  defp do_render(s, width, env) do
     max_padding = max(0, div(width - 1, 2))
     padding_x = min(s.padding_x, max_padding)
     content_width = max(1, width - padding_x * 2)
@@ -1566,11 +1412,10 @@ defmodule AgentTui.Editor do
 
     s = %{s | last_width: layout_width}
     layout_lines = layout_text(s, layout_width)
-    terminal_rows = s.tui |> Tui.terminal() |> terminal_rows()
-    max_visible_lines = max(5, div(terminal_rows * 3, 10))
+    max_visible_lines = max(5, div(env.rows * 3, 10))
 
     cursor_line_index =
-      case Enum.find_index(layout_lines, & &1.ll_has_cursor) do
+      case Enum.find_index(layout_lines, & &1.has_cursor) do
         nil -> 0
         idx -> idx
       end
@@ -1598,11 +1443,11 @@ defmodule AgentTui.Editor do
       end)
       |> Enum.map(fn {line, _} -> line end)
 
-    Ref.put(component.ref, %{
+    s = %{
       s
       | scroll_offset: scroll_offset,
         rendered_visible_line_count: length(visible_lines)
-    })
+    }
 
     result = []
     left_padding = String.duplicate(" ", padding_x)
@@ -1635,7 +1480,7 @@ defmodule AgentTui.Editor do
         do: result ++ [render_bottom_border(s, width, lines_below)],
         else: result
 
-    result
+    {result, s}
   end
 
   defp render_layout_line(
@@ -1645,19 +1490,19 @@ defmodule AgentTui.Editor do
          left_padding,
          right_padding
        ) do
-    display_text = layout_line.ll_text
-    line_visible_width = Utils.visible_width(layout_line.ll_text)
+    display_text = layout_line.text
+    line_visible_width = Utils.visible_width(layout_line.text)
 
     {display_text, line_visible_width, cursor_in_padding} =
-      if layout_line.ll_has_cursor and not is_nil(layout_line.ll_cursor_pos) do
-        cursor_pos = layout_line.ll_cursor_pos
-        before = binary_part(layout_line.ll_text, 0, cursor_pos)
+      if layout_line.has_cursor and not is_nil(layout_line.cursor_pos) do
+        cursor_pos = layout_line.cursor_pos
+        before = binary_part(layout_line.text, 0, cursor_pos)
 
         after_part =
           binary_part(
-            layout_line.ll_text,
+            layout_line.text,
             cursor_pos,
-            byte_size(layout_line.ll_text) - cursor_pos
+            byte_size(layout_line.text) - cursor_pos
           )
 
         marker = if emit_cursor_marker, do: Tui.cursor_marker(), else: ""
@@ -1702,17 +1547,17 @@ defmodule AgentTui.Editor do
     border =
       if hidden_line_count > 0,
         do: create_scroll_border("↑", hidden_line_count, width),
-        else: Tui.repeat("─", width)
+        else: String.duplicate("─", width)
 
-    s.theme.et_border_color.(border)
+    s.theme.border_color.(border)
   end
 
   defp render_bottom_border(s, width, hidden_line_count) do
     border =
       if hidden_line_count > 0,
         do: create_scroll_border("↓", hidden_line_count, width),
-        else: Tui.repeat("─", width)
+        else: String.duplicate("─", width)
 
-    s.theme.et_border_color.(border)
+    s.theme.border_color.(border)
   end
 end

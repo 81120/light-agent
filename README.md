@@ -13,14 +13,14 @@ It is a small, readable agent runtime rather than a full product:
 - a turn loop with tool execution, hooks, steering, follow-up queues, and
   early termination
 - sequential and parallel tool execution with `Task`s
-- a stateful `Agent` wrapper with event subscription, queueing, and
-  cooperative abort
+- a stateful `Agent` GenServer with async runs, event subscription,
+  queueing, and cooperative abort
 - an OpenAI-compatible streaming provider
 - filesystem/shell tools (`read_file`, `write_file`, `bash`)
 - local Qwen3 embedding/reranking (`qwen`): Qwen3-Embedding-0.6B and
   Qwen3-Reranker-0.6B on Apple Silicon via Emily (MLX), with Hugging
   Face Hub cache reuse and on-demand download
-- 148 tests: 13 agent-runtime, 83 TUI, 2 agent_llm, 10 baymax, and 40
+- 146 tests: 13 agent-runtime, 79 TUI, 4 agent_llm, 10 baymax, and 40
   qwen tests
 - idiomatic Elixir on the BEAM; `jason` (JSON) and `req` (HTTP) are the
   only dependencies outside the `qwen` app (which adds `nx`/`emily`)
@@ -59,16 +59,16 @@ mix baymax          # full-screen personal agent chat (needs a TTY)
 └── apps/
     ├── agent_core/       # fundamental agent building blocks
     │   └── lib/agent_core/
-    │       ├── types.ex         # transcript, tools, stream protocol, events
+    │       ├── message.ex       # transcript message structs + constructors
     │       ├── tool.ex          # the Tool struct (name, schema, execute, ...)
     │       ├── json_schema.ex   # small JSON Schema validator for tool args
     │       ├── schema.ex        # JSON Schema builders used by tool definitions
-    │       ├── agent.ex         # the loop + stateful Agent
+    │       ├── agent.ex         # stateful Agent GenServer (async prompt/abort)
+    │       ├── loop.ex          # the turn loop: scheduling, steering, hooks
+    │       ├── tool_runner.ex   # sequential/parallel tool execution
     │       ├── signal.ex        # cooperative abort flag on :atomics
     │       ├── builtin_tools.ex # assembles the default tool set
-    │       ├── ref.ex           # OCaml 'a ref over supervised ETS
-    │       ├── store.ex         # named ETS table + GenServer
-    │       ├── application.ex   # starts the store
+    │       ├── application.ex   # starts the task supervisor
     │       └── builtin_tools/   # one file per tool
     │           ├── tool_helpers.ex  # shared arg access + path resolution
     │           ├── read_file.ex
@@ -77,15 +77,20 @@ mix baymax          # full-screen personal agent chat (needs a TTY)
     ├── agent_llm/        # connects LLMs to the agent (depends on agent_core)
     │   └── lib/agent_llm/
     │       ├── dotenv.ex # minimal .env loader (KEY=VALUE, comments, quotes)
-    │       └── openai.ex # streaming Chat Completions provider (stream_fn)
+    │       ├── sse.ex    # incremental SSE line parser
+    │       ├── openai.ex # streaming Chat Completions provider (stream_fn)
+    │       └── openai/
+    │           └── stream.ex # SSE accumulation, tool-call/usage mapping
     ├── agent_tui/        # the terminal UI
     │   └── lib/agent_tui/
     │       ├── terminal.ex        # raw terminal: fd-0 port input, stty,
     │       │                      # latin1 stdio encoding
     │       ├── virtual_terminal.ex # in-memory terminal for tests
-    │       ├── tui.ex             # the Tui: render loop, focus, input listeners
+    │       ├── tui.ex             # the Tui GenServer: render loop, focus,
+    │       │                      # input listeners, component state
     │       ├── tui_alt_screen.ex  # alt-screen TUI (1049/2026, sync output)
-    │       ├── component.ex       # component handle + container (state in ETS)
+    │       ├── component.ex       # component handle (state in the TUI GenServer)
+    │       ├── env.ex             # render-time journal env (component_state)
     │       ├── layout.ex          # explicit layout tree + scroll + compositing
     │       ├── scroll_view.ex     # scroll state (follow-end, clamping, paging)
     │       ├── theme.ex           # truecolor palette + ANSI-safe line painting
@@ -93,13 +98,11 @@ mix baymax          # full-screen personal agent chat (needs a TTY)
     │       ├── sidebar.ex         # right rail: title, context, session, tools
     │       ├── composer.ex        # input box with accent prompt and footer slots
     │       ├── message_panel.ex   # left-rail, raised background for blocks
-    │       ├── status_bar.ex      # readiness, context usage, cost, key hints
     │       ├── utils.ex           # styled-string width/slice/wrap helpers
     │       ├── width.ex           # pure East-Asian/zero-width table
-    │       └── ...                # text, truncated_text, box, spacer, loader,
-    │                               # select_list, input, editor, keybindings,
-    │                               # keys, stdin_buffer, word_navigation,
-    │                               # bordered, style, ref/store/application
+    │       └── ...                # text, box, spacer, loader, select_list,
+    │                               # input, editor, keybindings, keys,
+    │                               # stdin_buffer, word_navigation
     └── baymax/            # the app (depends on the other three)
         └── lib/baymax/
             ├── config.ex        # env/.env → model + stream_fn
@@ -117,26 +120,31 @@ mix baymax          # full-screen personal agent chat (needs a TTY)
             └── model.ex        # embed / rerank over transformer + tokenizer
 ```
 
-`agent_core` and `agent_tui` own supervised `Store` GenServers (named ETS
-tables `:agent_core_state` / `:agent_tui_state`) started by their
-`Application` modules; `AgentCore.Ref` / `AgentTui.Ref` replicate OCaml `'a
-ref` on top of those tables.
+`agent_core`'s `Application` starts only a task supervisor (prompt runs
+and parallel tool tasks). The `Agent` itself is a GenServer owning its
+messages, listeners, and queues; on the TUI side all widget state lives
+inside the TUI GenServer. There is no ETS or shared mutable state
+anywhere.
 
 ## agent_tui
 
 `agent_tui` is a port of pi's terminal UI to Elixir components:
 
-- **`AgentTui.Tui`** owns the render loop, a component tree, a focus target,
-  and raw-mode stdin. Components call `request_render` (from any process —
-  it is an ETS flag); input listeners return `:consume` or `:continue`.
-- **`AgentTui.Component`** is the component handle: `%Component{ref,
-module}` with state in ETS; components implement `render(width) ::
-[String.t()]` and optional `handle_input/2`. Containers accept any
-  component via `add_child`.
-- **Widgets**: `Text`, `TruncatedText`, `Box`, `Spacer`, `Loader`,
-  `SelectList`, `Input`, `Editor` (multi-line, word wrap, scrolling, visual
-  movement), `Markdown`, `Bordered`, `Sidebar`, `Composer`, `MessagePanel`,
-  `StatusBar`.
+- **`AgentTui.Tui`** is a GenServer that owns the render loop, the
+  component registry (all widget state), a focus target, and raw-mode
+  stdin. Components call `request_render` (a message to the TUI
+  process, callable from anywhere); input listeners return `:consume`
+  or `:continue`.
+- **`AgentTui.Component`** is the component handle:
+  `%Component{id, module, tui}`; modules are registered with
+  `Tui.register(tui, module, opts)` and implement `init(opts)`,
+  `render(state, width, env)`, and `handle_input(state, data, env)`.
+  State is mutated with `Component.update/2` (a cast into the TUI
+  journal, applied before the next render) and read from outside with
+  `Component.state/1` or during render via `Env.component_state/2`.
+- **Widgets**: `Text`, `Box`, `Spacer`, `Loader`, `SelectList`, `Input`,
+  `Editor` (multi-line, word wrap, scrolling, visual movement),
+  `Markdown`, `Sidebar`, `Composer`, `MessagePanel`.
 - **Rendering model**: components return styled strings and never position
   the cursor; the cursor line carries the `\e_pi:c\a` marker and `Tui`
   resolves it. Measure text with `AgentTui.Utils.visible_width`, wrap/slice
@@ -167,9 +175,10 @@ encoding is restored on cleanup.
   `request_render` from a process or event handler.
 - **`AgentTui.Layout`** is an explicit layout tree (`{:leaf, c}` /
   `{:vstack, gap, entries}` / `{:hstack, gap, entries}` / `{:scroll, child,
-sv}`); entries are `{tree, opts}` pairs with `basis` / `grow` / `shrink`
+  sv}`); entries are `{tree, opts}` pairs with `basis` / `grow` / `shrink`
   / `visible` (closures) / `bg` opts. Visibility is decided per frame by
-  closures over ref state — never rebuild the tree per update.
+  closures reading registered component state — never rebuild the tree
+  per update.
 - **`AgentTui.ScrollView`** is pure scroll state: follow-end, clamping, and
   `scroll_by`/`scroll_to` semantics. The alt-screen TUI binds
   pageUp/pageDown/ctrl+home/ctrl+end and the mouse wheel (SGR and legacy
@@ -213,7 +222,8 @@ client over the same `Agent` runtime:
 It is a thin composition: an `{:hstack, ...}` of the chat column and a
 42-column sidebar. The chat column is a `{:vstack, ...}`
 (`Scroll[transcript]` + loader + palette + composer) whose entries'
-visibility is driven by ref flags, plus an `Agent.subscribe` handler that
+visibility is driven by a registered flags component (read per frame via
+`Env.component_state/2`), plus an `Agent.subscribe` listener that
 appends components to the transcript container.
 
 ## qwen
@@ -265,53 +275,56 @@ AgentMessage[] ──transform_context──▶ AgentMessage[]
                ──convert_to_llm─────▶ LLM messages ──stream_fn──▶ provider
 ```
 
-1. **`AgentCore.Types` message structs** are the transcript type. Custom app
-   messages go through the `%AgentCore.CustomMessage{kind, payload,
-timestamp}` escape hatch.
+1. **`AgentCore.Message` structs** are the transcript type. Custom app
+   messages go through the `%AgentCore.Message.CustomMessage{kind,
+   payload, timestamp}` escape hatch.
 2. **`stream_fn`** is the only provider-facing interface. It receives an
    `llm_context` (messages + tools) and pushes `assistant_event`s through a
    callback. It must never raise: failures are returned as an assistant
    message with `stop_reason: :error` or `:aborted`.
-3. **The loop** (`AgentCore.Agent` `run_agent_loop*`) owns turn scheduling,
-   tool execution, and event emission.
-4. **`AgentCore.Agent`** owns mutable state, listeners, and the
-   steering/follow-up queues.
+3. **The loop** (`AgentCore.Loop`, run in a task spawned by the Agent)
+   owns turn scheduling, tool execution, and event emission.
+4. **`AgentCore.Agent`** is a GenServer owning the messages, listeners,
+   and the steering/follow-up queues; `prompt`/`continue` are async and
+   `prompt_sync`/`continue_sync` block until the run finishes.
 
 ### OCaml → Elixir mapping
 
 | OCaml                     | this project                                         |
 | ------------------------- | ---------------------------------------------------- |
-| `Types.message` variant   | `AgentCore.Types` message structs                    |
-| `Types.assistant_message` | `%AgentCore.Types.AssistantMessage{}`                |
-| `Types.tool`              | `%AgentCore.Types.Tool{}`                            |
-| `Types.stream_fn`         | `AgentCore.Types.stream_fn()`                        |
+| `Types.message` variant   | `AgentCore.Message` structs                          |
+| `Types.assistant_message` | `%AgentCore.Message.AssistantMessage{}`             |
+| `Types.tool`              | `%AgentCore.Tool{}`                                  |
+| `Types.stream_fn`         | plain function (`model, context, options, emit`)     |
 | `Types.agent_event`       | tagged tuples (`{:text_delta, idx, delta, partial}`) |
-| `Agent.run_agent_loop`    | `AgentCore.Agent.run_agent_loop*`                    |
-| `class Agent`             | `AgentCore.Agent` + functions                        |
+| `Agent.run_agent_loop`    | `AgentCore.Loop.run/6` (in a supervised task)        |
+| `class Agent`             | `AgentCore.Agent` GenServer                          |
 | `Types.abort`             | `AgentCore.Signal` (cooperative flag on `:atomics`)  |
 | `Eio.Fiber.all` for tools | `Task.Supervisor` / `Task`                           |
-| `'a ref`                  | `AgentCore.Ref` / `AgentTui.Ref` (ETS)               |
-| objects (`#method`)       | modules + `%Component{ref, module}` dispatch         |
+| `'a ref`                  | unnecessary — GenServer/Agent state, process mailboxes |
+| objects (`#method`)       | modules + `%Component{id, module, tui}` dispatch     |
 | `uuseg` / `uucp`          | `String.graphemes/1` / `AgentTui.Width`              |
 
 ## A minimal agent
 
 ```elixir
-alias AgentCore.{Agent, BuiltinTools, Types}
+alias AgentCore.{Agent, BuiltinTools, Message, Model}
 alias AgentLlm.OpenAI
 
-model = %Types.Model{
+model = %Model{
   model_id: "gpt-4.1-mini",
   model_name: "GPT-4.1 mini",
   provider: "openai",
   api: "openai",
-  base_url: "https://api.openai.com/v1"
+  base_url: "https://api.openai.com/v1",
+  context_window: 128_000,
+  max_tokens: 16_384
 }
 
 stream_fn = OpenAI.create(api_key: System.get_env("OPENAI_API_KEY"))
 
-agent =
-  Agent.create(
+{:ok, agent} =
+  Agent.start_link(
     system_prompt: "You are a concise coding agent.",
     model: model,
     tools: BuiltinTools.create(),
@@ -326,7 +339,7 @@ _unsubscribe =
     {:tool_execution_start, _id, name, args} ->
       IO.puts("\n[tool] #{name} #{inspect(args)}")
 
-    {:message_end, %Types.AssistantMessage{}} ->
+    {:message_end, %Message.AssistantMessage{}} ->
       IO.puts("")
 
     _ ->
@@ -334,7 +347,12 @@ _unsubscribe =
   end)
 
 Agent.prompt(agent, "List the files in this directory.")
+# or, blocking until the run finishes:
+# Agent.prompt_sync(agent, "List the files in this directory.")
 ```
+
+Prompting again while a run is still in flight raises
+(`Agent.streaming?/1` reports the in-flight state).
 
 `OpenAI.create/1` defaults `api_key:` to `System.get_env("OPENAI_API_KEY")`.
 The `Agent` can also supply a key per run via `api_key:` or `get_api_key:`;
@@ -347,17 +365,17 @@ the provider prefers the per-run value when present. The baymax app resolves
 A tool is a JSON Schema plus a function:
 
 ```elixir
-alias AgentCore.{Schema, Types}
+alias AgentCore.{BuiltinTools, Schema, Tool}
 
 word_count =
-  Types.make_tool(
+  Tool.build(
     "word_count",
     "Count the words in a UTF-8 file.",
     Schema.obj([{"path", Schema.str(description: "File path")}],
       required: ["path"]
     ),
     fn context ->
-      path = AgentCore.BuiltinTools.ToolHelpers.string_arg(context.args, "path")
+      path = BuiltinTools.ToolHelpers.string_arg(context.args, "path")
       content = File.read!(path)
 
       words =
@@ -366,14 +384,14 @@ word_count =
         |> Enum.reject(&(String.trim(&1) == ""))
         |> length()
 
-      Types.tool_text("#{words} words", details: %{"words" => words})
+      Tool.text("#{words} words", details: %{"words" => words})
     end
   )
 ```
 
 Tools can:
 
-- return `Types.tool_text/2` or construct the `ToolResultMessage` directly;
+- return `Tool.text/2` or construct the `ToolResultMessage` directly;
 - set `is_error: true` without raising;
 - set `terminate: true` to stop the loop when **every** result in the batch
   does;
@@ -417,20 +435,20 @@ A tool-using prompt:
 Notes:
 
 - `message_update` is emitted only for assistant messages.
-- `agent_end` is the last event; subscribers are plain functions, so
-  notification is synchronous.
+- `agent_end` is the last event; listeners are functions (called
+  synchronously) or pids (sent `{:agent_event, event}`).
 - `Agent.subscribe/2` returns an unsubscribe function.
-- `Agent.get_is_streaming/1` and friends are updated before listeners run.
+- `Agent.streaming?/1` and friends are updated before listeners run.
 
 ## Hooks
 
 ```elixir
-agent =
-  Agent.create(
+{:ok, agent} =
+  Agent.start_link(
     model: model,
     stream_fn: stream_fn,
     before_tool_call: fn context, _signal ->
-      if context.bt_call.name == "bash" do
+      if context.call.name == "bash" do
         %{block: true, block_reason: "bash is disabled", block_terminate: false}
       else
         nil
@@ -449,8 +467,8 @@ before conversion) and `convert_to_llm` (drop UI-only messages).
 ## Steering and follow-up queues
 
 ```elixir
-Agent.steer(agent, Types.user("Stop and do this instead."))
-Agent.follow_up(agent, Types.user("After you finish, write a summary."))
+Agent.steer(agent, Message.user("Stop and do this instead."))
+Agent.follow_up(agent, Message.user("After you finish, write a summary."))
 Agent.prompt(agent, "Start the task.")
 
 Agent.clear_steering_queue(agent)
@@ -460,7 +478,7 @@ Agent.clear_all_queues(agent)
 
 Queue modes: `:one_at_a_time` (default) injects one queued message per
 drain point; `:all` injects every queued message at once. Set them with
-`steering_mode:` / `follow_up_mode:` at creation.
+`steering_mode:` / `follow_up_mode:` at start.
 
 Steering is polled after a turn's tool results. Follow-up is polled only
 when the agent would otherwise stop. This is the same two-queue design as
@@ -500,14 +518,16 @@ These are deliberate scope choices, not accidents:
 - **Costs are not computed.** Token usage is tracked; `cost_usd` is zero.
 - **No MCP, codemode, proxy, session persistence, or retries yet.** Those
   are natural next modules.
-- **The historical quirk is kept**: `duration_ms` fields hold seconds
-  (float), matching the OCaml/TS originals.
+- **The historical quirk is fixed**: `duration_ms` fields hold real
+  milliseconds (integer), unlike the OCaml/TS originals which stored
+  seconds there.
 
-The agent loop is intentionally synchronous inside the caller's process.
-Parallel tool calls are the only place where processes are forked. This
-keeps event ordering easy to reason about: `tool_execution_end` follows
-completion order, while persisted tool-result messages remain in assistant
-source order, matching pi.
+The agent loop runs in a process spawned (under `AgentCore.TaskSup`)
+by `Agent.prompt`/`continue`; the `*_sync` variants block until the run
+finishes. Parallel tool calls fork further tasks. This keeps event
+ordering easy to reason about: `tool_execution_end` follows completion
+order, while persisted tool-result messages remain in assistant source
+order, matching pi.
 
 ## Next steps
 
@@ -517,7 +537,7 @@ source order, matching pi.
    use.
 3. **Context compaction** — implement `transform_context` with token
    estimates.
-4. **MCP** — wrap MCP tools as `%Types.Tool{}` values.
+4. **MCP** — wrap MCP tools as `%AgentCore.Tool{}` values.
 5. **Retries/backoff** — wrap `stream_fn`; keep the no-raise contract.
 6. **More tools** — `edit_file`, `glob`, `grep`, `apply_patch`.
 

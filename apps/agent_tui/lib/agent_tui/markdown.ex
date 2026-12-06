@@ -1,5 +1,5 @@
 defmodule AgentTui.Markdown do
-  alias AgentTui.{Component, Ref, Theme, Tui, Utils}
+  alias AgentTui.{Component, Tui, Theme, Utils}
 
   @reset "\e[0m"
   @bold_style "\e[1m"
@@ -12,45 +12,61 @@ defmodule AgentTui.Markdown do
 
   defstruct source: "", cached_width: nil, cached_lines: nil
 
-  def new(opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{
-      source: Keyword.get(opts, :text_value, "")
-    })
+  def init(opts \\ []) do
+    %__MODULE__{source: Keyword.get(opts, :text_value, "")}
   end
 
+  def new(tui, opts \\ []), do: Tui.register(tui, __MODULE__, opts)
+
   def set_text(component, new_text) do
-    Ref.update(component.ref, fn state ->
-      if state.source == new_text do
-        state
-      else
-        %{state | source: new_text, cached_width: nil, cached_lines: nil}
-      end
-    end)
+    Component.update(component, &set_text_state(&1, new_text))
+  end
+
+  def set_text_state(state, new_text) do
+    if state.source == new_text do
+      state
+    else
+      %{state | source: new_text, cached_width: nil, cached_lines: nil}
+    end
   end
 
   def invalidate(component) do
-    Ref.update(component.ref, fn state ->
+    Component.update(component, fn state ->
       %{state | cached_width: nil, cached_lines: nil}
     end)
   end
 
   def get_text(component), do: Component.state(component).source
 
-  def render(component, width) do
-    state = Component.state(component)
-
+  def render(state, width, _env) do
     if state.cached_width == width and not is_nil(state.cached_lines) do
-      state.cached_lines
+      {state.cached_lines, state}
     else
       lines = render_markdown(width, state.source)
 
-      Ref.update(component.ref, fn s ->
-        %{s | cached_width: width, cached_lines: lines}
-      end)
-
-      lines
+      {lines,
+       %{
+         state
+         | cached_width: width,
+           cached_lines: lines
+       }}
     end
   end
+
+  def find_sub(s, pattern, from) do
+    from = max(0, from)
+
+    if from >= byte_size(s) do
+      nil
+    else
+      case :binary.match(s, pattern, scope: {from, byte_size(s) - from}) do
+        {pos, _len} -> pos
+        :nomatch -> nil
+      end
+    end
+  end
+
+  def repeat(s, n), do: String.duplicate(s, max(0, n))
 
   def style_inline(text), do: style_inline(text, 0, [])
 
@@ -63,7 +79,7 @@ defmodule AgentTui.Markdown do
 
     cond do
       c == ?` ->
-        case Tui.find_sub(text, "`", i + 1) do
+        case find_sub(text, "`", i + 1) do
           nil ->
             style_inline(text, i + 1, [c | acc])
 
@@ -78,7 +94,7 @@ defmodule AgentTui.Markdown do
         end
 
       c == ?* and i + 1 < n and :binary.at(text, i + 1) == ?* ->
-        case Tui.find_sub(text, "**", i + 2) do
+        case find_sub(text, "**", i + 2) do
           nil ->
             style_inline(text, i + 2, ["**" | acc])
 
@@ -93,7 +109,7 @@ defmodule AgentTui.Markdown do
         end
 
       c == ?* ->
-        case Tui.find_sub(text, "*", i + 1) do
+        case find_sub(text, "*", i + 1) do
           nil ->
             style_inline(text, i + 1, [c | acc])
 
@@ -108,14 +124,14 @@ defmodule AgentTui.Markdown do
         end
 
       c == ?[ ->
-        mid = Tui.find_sub(text, "](", i + 1)
+        mid = find_sub(text, "](", i + 1)
 
         case mid do
           nil ->
             style_inline(text, i + 1, [c | acc])
 
           mid ->
-            case Tui.find_sub(text, ")", mid + 2) do
+            case find_sub(text, ")", mid + 2) do
               nil ->
                 style_inline(text, i + 1, [c | acc])
 
@@ -486,7 +502,7 @@ defmodule AgentTui.Markdown do
       overhead = 3 * ncols + 1
 
       if width < overhead + ncols do
-        separator = Theme.dim(Tui.repeat("─", max(1, width)))
+        separator = Theme.dim(repeat("─", max(1, width)))
 
         render_plain_row = fn cells ->
           Utils.wrap_text_with_ansi(Enum.join(cells, " | "), width)
@@ -513,7 +529,7 @@ defmodule AgentTui.Markdown do
         border_line = fn left, mid, right ->
           parts =
             Enum.map(0..(ncols - 1), fn i ->
-              table_border(Tui.repeat("─", Enum.at(widths, i) + 2))
+              table_border(repeat("─", Enum.at(widths, i) + 2))
             end)
 
           table_border(left) <>
@@ -630,7 +646,7 @@ defmodule AgentTui.Markdown do
         end)
 
       :hr ->
-        [@hr_style <> Tui.repeat("─", width) <> @reset]
+        [@hr_style <> repeat("─", width) <> @reset]
 
       {:table, header, alignments, rows} ->
         render_table(width, header, alignments, rows)

@@ -1,5 +1,5 @@
 defmodule AgentTui.VirtualTerminal do
-  alias AgentTui.{Ref, Terminal, Utils}
+  use GenServer
 
   defstruct columns: 80,
             rows: 24,
@@ -7,71 +7,92 @@ defmodule AgentTui.VirtualTerminal do
             on_resize: nil,
             output: []
 
-  def new(width, height) do
-    %Terminal{
-      mod: __MODULE__,
-      ref: Ref.new(%__MODULE__{columns: width, rows: height})
-    }
+  def start_link(width \\ 80, height \\ 24) do
+    GenServer.start_link(__MODULE__, {width, height})
   end
 
-  def start(%Terminal{ref: ref}, on_input, on_resize) do
-    Ref.update(ref, fn s -> %{s | on_input: on_input, on_resize: on_resize} end)
+  def start(vt, on_input, on_resize),
+    do: GenServer.call(vt, {:terminal_start, on_input, on_resize})
+
+  def stop(vt), do: GenServer.call(vt, :terminal_stop)
+
+  def write(vt, data), do: GenServer.call(vt, {:terminal_write, data})
+
+  def columns(vt), do: GenServer.call(vt, :terminal_columns)
+
+  def rows(vt), do: GenServer.call(vt, :terminal_rows)
+
+  def kitty_protocol_active(vt),
+    do: GenServer.call(vt, :terminal_kitty_protocol_active)
+
+  def set_progress(vt, active),
+    do: GenServer.call(vt, {:terminal_set_progress, active})
+
+  def inject_input(vt, data), do: GenServer.call(vt, {:inject_input, data})
+
+  def resize(vt, width, height),
+    do: GenServer.call(vt, {:resize, width, height})
+
+  def get_output(vt), do: GenServer.call(vt, :get_output)
+
+  def clear_output(vt), do: GenServer.call(vt, :clear_output)
+
+  @impl true
+  def init({width, height}) do
+    {:ok, %__MODULE__{columns: width, rows: height}}
   end
 
-  def stop(%Terminal{ref: ref}) do
-    Ref.update(ref, fn s -> %{s | on_input: nil, on_resize: nil} end)
+  @impl true
+  def handle_call({:terminal_start, on_input, on_resize}, _from, s) do
+    {:reply, :ok, %{s | on_input: on_input, on_resize: on_resize}}
   end
 
-  def write(%Terminal{ref: ref}, data) do
-    Ref.update(ref, fn s -> %{s | output: [data | s.output]} end)
+  def handle_call(:terminal_stop, _from, s) do
+    {:reply, :ok, %{s | on_input: nil, on_resize: nil}}
   end
 
-  def columns(%Terminal{ref: ref}), do: Ref.get(ref).columns
-  def rows(%Terminal{ref: ref}), do: Ref.get(ref).rows
-  def kitty_protocol_active(%Terminal{}), do: false
-
-  def move_by(t, lines) when lines > 0, do: write(t, "\e[#{lines}B")
-  def move_by(t, lines) when lines < 0, do: write(t, "\e[#{-lines}A")
-  def move_by(_t, 0), do: :ok
-
-  def hide_cursor(t), do: write(t, "\e[?25l")
-  def show_cursor(t), do: write(t, "\e[?25h")
-  def clear_line(t), do: write(t, "\e[K")
-  def clear_from_cursor(t), do: write(t, "\e[J")
-  def clear_screen(t), do: write(t, "\e[2J\e[H")
-
-  def set_title(t, title) do
-    write(t, "\e]0;" <> Utils.replace_control_characters(title) <> "\a")
+  def handle_call({:terminal_write, data}, _from, s) do
+    {:reply, :ok, %{s | output: [data | s.output]}}
   end
 
-  def set_progress(t, true), do: write(t, "\e]9;4;3\a")
-  def set_progress(t, false), do: write(t, "\e]9;4;0\a")
+  def handle_call(:terminal_columns, _from, s), do: {:reply, s.columns, s}
 
-  def inject_input(%Terminal{ref: ref}, data) do
-    case Ref.get(ref).on_input do
+  def handle_call(:terminal_rows, _from, s), do: {:reply, s.rows, s}
+
+  def handle_call(:terminal_kitty_protocol_active, _from, s) do
+    {:reply, false, s}
+  end
+
+  def handle_call({:terminal_set_progress, active}, _from, s) do
+    data = if active, do: "\e]9;4;3\a", else: "\e]9;4;0\a"
+    {:reply, :ok, %{s | output: [data | s.output]}}
+  end
+
+  def handle_call({:inject_input, data}, _from, s) do
+    case s.on_input do
       on_input when is_function(on_input) -> on_input.(data)
       nil -> :ok
     end
+
+    {:reply, :ok, s}
   end
 
-  def resize(%Terminal{ref: ref}, width, height) do
-    Ref.update(ref, fn s -> %{s | columns: width, rows: height} end)
+  def handle_call({:resize, width, height}, _from, s) do
+    s = %{s | columns: width, rows: height}
 
-    case Ref.get(ref).on_resize do
+    case s.on_resize do
       on_resize when is_function(on_resize) -> on_resize.()
       nil -> :ok
     end
+
+    {:reply, :ok, s}
   end
 
-  def get_output(%Terminal{ref: ref}) do
-    ref
-    |> Ref.get()
-    |> Map.fetch!(:output)
-    |> Enum.reverse()
-    |> IO.iodata_to_binary()
+  def handle_call(:get_output, _from, s) do
+    {:reply, s.output |> Enum.reverse() |> IO.iodata_to_binary(), s}
   end
 
-  def clear_output(%Terminal{ref: ref}) do
-    Ref.update(ref, fn s -> %{s | output: []} end)
+  def handle_call(:clear_output, _from, s) do
+    {:reply, :ok, %{s | output: []}}
   end
 end

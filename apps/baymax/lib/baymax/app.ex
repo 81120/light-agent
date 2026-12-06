@@ -1,16 +1,19 @@
 defmodule Baymax.App do
-  alias AgentCore.{Agent, BuiltinTools, Types}
-  alias AgentCore.Types.AssistantMessage
+  @moduledoc false
+
+  alias AgentCore.{Agent, BuiltinTools, Message}
+  alias AgentCore.Message.AssistantMessage
 
   alias AgentTui.{
     Box,
+    Component,
     Composer,
     Editor,
+    Env,
     Input,
     Keys,
     Layout,
     Loader,
-    Ref,
     ScrollView,
     SelectList,
     Sidebar,
@@ -27,6 +30,34 @@ defmodule Baymax.App do
   alias AgentTui.Sidebar.SidebarData
   alias Baymax.{Config, Fmt, PaletteView, Transcript, WebSearch}
 
+  defmodule Flags do
+    @moduledoc false
+
+    defstruct session_start: 0.0,
+              session_title: "New session",
+              is_responding: false,
+              show_thought_record: false,
+              palette_open: false
+
+    def init(opts \\ []), do: struct(__MODULE__, opts)
+  end
+
+  defmodule State do
+    @moduledoc false
+
+    defstruct [
+      :agent,
+      :tui,
+      :transcript,
+      :loader,
+      :editor,
+      :flags,
+      :palette,
+      :turn_start,
+      muted: false
+    ]
+  end
+
   @version "0.1.0"
 
   def version, do: @version
@@ -38,8 +69,8 @@ defmodule Baymax.App do
   def run do
     {model, stream_fn} = Config.make_provider()
 
-    agent =
-      Agent.create(
+    {:ok, agent} =
+      Agent.start_link(
         system_prompt:
           "You are Baymax, the user's smart personal agent running in a terminal. You help " <>
             "with questions, planning, files, and shell tasks using your tools. Keep answers " <>
@@ -49,128 +80,103 @@ defmodule Baymax.App do
         tools: build_tools()
       )
 
-    parent = self()
-    quit = fn -> send(parent, :quit) end
+    app = self()
 
-    session_start = Ref.new(Types.now())
-    session_title = Ref.new("New session")
-    is_responding = Ref.new(false)
-    show_thought_record = Ref.new(false)
-    turn_start = Ref.new(0.0)
-    palette_open = Ref.new(false)
-    turn_id = Ref.new(0)
-    abort_muted = Ref.new(false)
-    workspace = Fmt.abbreviate_home(File.cwd!())
-    tool_names = Enum.map(Agent.get_tools(agent), & &1.name)
+    {:ok, terminal} = Terminal.start_link()
+    {:ok, tui} = TuiAltScreen.start_link(terminal)
 
-    get_stats = fn ->
-      {tokens, cost} =
-        Enum.reduce(Agent.get_messages(agent), {0, 0.0}, fn
-          %AssistantMessage{} = message, {tokens, cost} ->
-            tokens =
-              if message.usage.total_tokens > 0,
-                do: message.usage.total_tokens,
-                else: tokens
-
-            {tokens, cost + message.usage.cost_usd}
-
-          _message, acc ->
-            acc
-        end)
-
-      %{
-        tokens: tokens,
-        cost_usd: cost,
-        elapsed: Types.now() - Ref.get(session_start),
-        working: Ref.get(is_responding)
-      }
-    end
+    flags = Tui.register(tui, Flags, session_start: Message.now())
 
     left_bg = fn line ->
       Theme.paint_line(Theme.panel_alt_style(), Utils.visible_width(line), line)
     end
 
-    terminal = Terminal.new()
-    tui = TuiAltScreen.new(terminal)
-
-    scroll_state = ScrollView.new()
-    transcript = Transcript.new(tui, scroll_state)
-
-    transcript_box = Box.new(padding_x: 2, padding_y: 1, bg_fn: left_bg)
-    Box.add_child(transcript_box, Transcript.container(transcript))
+    scroll_state = ScrollView.new(tui)
+    transcript = Transcript.new(tui, scroll_state, left_bg)
+    transcript_box = Transcript.container(transcript)
 
     loader = Loader.new(tui, &Fmt.accent/1, &Fmt.dim/1, message: "Thinking...")
 
-    loader_box = Box.new(padding_x: 1, padding_y: 0, bg_fn: left_bg)
+    loader_box = Box.new(tui, padding_x: 1, padding_y: 0, bg_fn: left_bg)
     Box.add_child(loader_box, loader)
 
     editor =
-      Editor.new(tui, %EditorTheme{et_border_color: &Fmt.accent/1},
+      Editor.new(tui, %EditorTheme{border_color: &Fmt.accent/1},
         show_borders: false,
         placeholder: "Type a message..."
       )
 
     composer =
-      Composer.new(
+      Composer.new(tui,
         child: editor,
         padding_x: 2,
         padding_right: 2,
         padding_y: 1,
         footer_gap: 1,
-        footer_left: fn -> Fmt.accent("BUILD") <> Fmt.dim(" · enter send") end,
-        footer_right: fn -> Fmt.dim(model.model_id) end
+        footer_left: fn _env ->
+          Fmt.accent("BUILD") <> Fmt.dim(" · enter send")
+        end,
+        footer_right: fn _env -> Fmt.dim(model.model_id) end
       )
 
+    workspace = Fmt.abbreviate_home(File.cwd!())
+    tool_names = Enum.map(Agent.tools(agent), & &1.name)
+
     sidebar =
-      Sidebar.new(fn ->
-        stats = get_stats.()
+      Sidebar.new(
+        tui,
+        fn env ->
+          f = Env.component_state(env, flags)
+          {tokens, cost} = usage_stats(agent)
 
-        %SidebarData{
-          sd_title: Ref.get(session_title),
-          sd_context_tokens: stats.tokens,
-          sd_context_window: model.context_window,
-          sd_cost_usd: stats.cost_usd,
-          sd_tools: tool_names,
-          sd_session: Fmt.format_duration(stats.elapsed),
-          sd_workspace: workspace,
-          sd_version: @version
-        }
-      end)
+          %SidebarData{
+            title: f.session_title,
+            context_tokens: tokens,
+            context_window: model.context_window,
+            cost_usd: cost,
+            tools: tool_names,
+            session: Fmt.format_duration(Message.now() - f.session_start),
+            workspace: workspace,
+            version: @version
+          }
+        end
+      )
 
-    palette_filter = Input.new()
+    palette_filter = Input.new(tui)
 
     palette_list =
       SelectList.new(
+        tui,
         [
           %SelectItem{
-            si_value: "/help",
-            si_label: "/help",
-            si_description: "show keyboard and command help"
+            value: "/help",
+            label: "/help",
+            description: "show keyboard and command help"
           },
           %SelectItem{
-            si_value: "/clear",
-            si_label: "/clear",
-            si_description: "clear the conversation"
+            value: "/clear",
+            label: "/clear",
+            description: "clear the conversation"
           },
           %SelectItem{
-            si_value: "/quit",
-            si_label: "/quit",
-            si_description: "quit baymax"
+            value: "/quit",
+            label: "/quit",
+            description: "quit baymax"
           }
         ],
         5,
         %SelectListTheme{
-          sl_selected_prefix: &Fmt.accent/1,
-          sl_selected_text: &Fmt.accent/1,
-          sl_description: &Fmt.dim/1,
-          sl_scroll_info: &Fmt.dim/1,
-          sl_no_match: &Fmt.dim/1
+          selected_prefix: &Fmt.accent/1,
+          selected_text: &Fmt.accent/1,
+          description: &Fmt.dim/1,
+          scroll_info: &Fmt.dim/1,
+          no_match: &Fmt.dim/1
         }
       )
 
-    palette = PaletteView.new(palette_filter, palette_list)
+    palette = PaletteView.new(tui, palette_filter, palette_list)
 
-    palette_box = Box.new(padding_x: 0, padding_y: 0, bg_fn: left_bg)
+    palette_box = Box.new(tui, padding_x: 0, padding_y: 0, bg_fn: left_bg)
     Box.add_child(palette_box, palette)
 
     TuiAltScreen.set_default_style(tui, Theme.default_style())
@@ -185,186 +191,47 @@ defmodule Baymax.App do
               Layout.opts(grow: 1, basis: 1)},
              {{:leaf, loader_box},
               Layout.opts(
-                visible: fn ->
-                  Ref.get(is_responding) || Ref.get(show_thought_record)
+                visible: fn env ->
+                  f = Env.component_state(env, flags)
+                  f.is_responding or f.show_thought_record
                 end
               )},
              {{:leaf, palette_box},
-              Layout.opts(visible: fn -> Ref.get(palette_open) end)},
+              Layout.opts(
+                visible: fn env ->
+                  Env.component_state(env, flags).palette_open
+                end
+              )},
              {{:leaf, composer}, Layout.default_opts()}
            ]}, Layout.opts(grow: 1, basis: 1, bg: Theme.panel_alt_style())},
          {{:leaf, sidebar}, Layout.opts(basis: 42, shrink: 0)}
        ]}
     )
 
-    _unsubscribe_events =
-      Agent.subscribe(agent, fn event ->
-        case event do
-          :agent_start -> Ref.put(abort_muted, false)
-          _ -> :ok
-        end
+    Editor.set_on_submit(editor, fn value -> send(app, {:submit, value}) end)
 
-        unless Ref.get(abort_muted),
-          do: Transcript.handle_event(transcript, event)
-      end)
+    SelectList.set_on_select(palette_list, fn item ->
+      send(app, {:command, item.value})
+    end)
 
-    clear_conversation = fn ->
-      Transcript.reset(transcript)
-      Agent.reset(agent)
-      Ref.put(session_title, "New session")
-      Ref.put(session_start, Types.now())
-      Ref.put(show_thought_record, false)
-    end
+    SelectList.set_on_cancel(palette_list, fn -> send(app, :palette_cancel) end)
 
-    set_session_title = fn prompt ->
-      if Ref.get(session_title) == "New session" do
-        first_line =
-          prompt
-          |> String.split("\n")
-          |> List.first("")
-          |> String.trim()
+    _unsubscribe_events = Agent.subscribe(agent, app)
 
-        if first_line != "" do
-          Ref.put(
-            session_title,
-            Utils.truncate_to_width(first_line, 80, ellipsis: "…")
-          )
-        end
-      end
-    end
-
-    finish_turn_ui = fn aborted ->
-      Loader.stop(loader)
-      Loader.set_indicator(loader, %Indicator{li_frames: [], li_interval_ms: 0})
-
-      Loader.set_message(
-        loader,
-        Fmt.yellow("✻") <>
-          Fmt.dim(
-            " Thought (" <>
-              Fmt.format_short_duration(Types.now() - Ref.get(turn_start)) <>
-              ")"
-          ) <>
-          if(aborted, do: Fmt.red(" · aborted"), else: "")
-      )
-
-      Ref.put(show_thought_record, true)
-      Transcript.reset_streaming(transcript)
-      Ref.put(is_responding, false)
-      Editor.set_disable_submit(editor, false)
-      Tui.request_render(tui)
-    end
-
-    editor_submit = fn value ->
-      unless Ref.get(is_responding) do
-        trimmed = String.trim(value)
-
-        cond do
-          trimmed == "/clear" ->
-            clear_conversation.()
-
-          trimmed == "/help" ->
-            Transcript.show_help(transcript)
-
-          trimmed == "/quit" ->
-            quit.()
-
-          trimmed == "" ->
-            :ok
-
-          true ->
-            Ref.put(is_responding, true)
-            Ref.put(show_thought_record, false)
-            Editor.set_disable_submit(editor, true)
-            set_session_title.(trimmed)
-            Transcript.reset_streaming(transcript)
-            Transcript.add_user_message(transcript, trimmed)
-            Loader.set_message(loader, "Thinking...")
-            Loader.set_indicator(loader, nil)
-            Ref.put(turn_start, Types.now())
-            Tui.request_render(tui)
-            Ref.update(turn_id, &(&1 + 1))
-            my_turn = Ref.get(turn_id)
-
-            Tui.fork_fiber(tui, fn ->
-              try do
-                wait_until_not_streaming(agent)
-                Agent.prompt(agent, trimmed)
-              rescue
-                exception ->
-                  Transcript.add_error(
-                    transcript,
-                    Fmt.red("⚠ " <> Exception.message(exception))
-                  )
-              end
-
-              if Ref.get(turn_id) == my_turn, do: finish_turn_ui.(false)
-            end)
-
-            :ok
-        end
-      end
-    end
-
-    Editor.set_on_submit(editor, editor_submit)
-
-    open_palette = fn filter ->
-      Ref.put(palette_open, true)
-      TuiAltScreen.set_scroll_keys_enabled(tui, false)
-      Input.set_value(palette_filter, filter)
-      SelectList.set_filter(palette_list, filter)
-      Tui.set_focus(tui, palette)
-      Tui.request_render(tui)
-    end
-
-    close_palette = fn ->
-      Ref.put(palette_open, false)
-      TuiAltScreen.set_scroll_keys_enabled(tui, true)
-      Tui.set_focus(tui, editor)
-      Tui.request_render(tui)
-    end
-
-    SelectList.set_on_select(
-      palette_list,
-      fn item ->
-        close_palette.()
-
-        case item.si_value do
-          "/help" -> Transcript.show_help(transcript)
-          "/clear" -> clear_conversation.()
-          "/quit" -> quit.()
-          _ -> :ok
-        end
-      end
-    )
-
-    SelectList.set_on_cancel(palette_list, close_palette)
-
-    _unsubscribe_keys =
+    _remover_keys =
       Tui.add_input_listener(tui, fn data ->
         cond do
           Keys.matches_key(data, "ctrl+p") ->
-            if Ref.get(palette_open),
-              do: close_palette.(),
-              else: open_palette.("")
-
+            send(app, :toggle_palette)
             :consume
 
           Keys.matches_key(data, "ctrl+c") ->
-            quit.()
+            send(app, :quit)
             :consume
 
-          escape_stops_agent(
-            Ref.get(is_responding),
-            Ref.get(palette_open),
-            data
-          ) ->
-            Agent.abort(agent)
-            Ref.put(abort_muted, true)
-            Ref.update(turn_id, &(&1 + 1))
-            Transcript.add_aborted(transcript)
-            finish_turn_ui.(true)
-            :consume
+          Keys.matches_key(data, "escape") ->
+            send(app, :escape_pressed)
+            :continue
 
           true ->
             :continue
@@ -386,16 +253,256 @@ defmodule Baymax.App do
     end
 
     Tui.set_focus(tui, editor)
-
     Tui.start(tui)
 
-    Tui.fork_fiber(tui, fn -> ticker_loop(tui) end)
+    state = %State{
+      agent: agent,
+      tui: tui,
+      transcript: transcript,
+      loader: loader,
+      editor: editor,
+      flags: flags,
+      palette: palette,
+      turn_start: 0.0,
+      muted: false
+    }
 
+    schedule_tick()
+    run_loop(state)
+  end
+
+  defp run_loop(state) do
     receive do
-      :quit -> :ok
-    end
+      :quit ->
+        Tui.stop(state.tui)
 
-    Tui.stop(tui)
+      message ->
+        run_loop(handle_message(state, message))
+    end
+  end
+
+  defp handle_message(state, {:submit, value}), do: handle_submit(state, value)
+
+  defp handle_message(state, {:command, value}),
+    do: handle_command(state, value)
+
+  defp handle_message(state, :toggle_palette), do: toggle_palette(state)
+
+  defp handle_message(state, :palette_cancel), do: close_palette(state)
+
+  defp handle_message(state, :escape_pressed), do: handle_escape(state)
+
+  defp handle_message(state, {:agent_event, event}),
+    do: handle_agent_event(state, event)
+
+  defp handle_message(state, :tick) do
+    Tui.request_render(state.tui)
+    schedule_tick()
+    state
+  end
+
+  defp handle_message(state, _message), do: state
+
+  defp handle_submit(state, value) do
+    if Component.state(state.flags).is_responding do
+      state
+    else
+      trimmed = String.trim(value)
+
+      cond do
+        trimmed == "/clear" ->
+          clear_conversation(state)
+
+        trimmed == "/help" ->
+          show_help(state)
+
+        trimmed == "/quit" ->
+          send(self(), :quit)
+          state
+
+        trimmed == "" ->
+          state
+
+        true ->
+          start_turn(state, trimmed)
+      end
+    end
+  end
+
+  defp handle_command(state, value) do
+    state = close_palette(state)
+
+    case value do
+      "/help" ->
+        show_help(state)
+
+      "/clear" ->
+        clear_conversation(state)
+
+      "/quit" ->
+        send(self(), :quit)
+        state
+
+      _ ->
+        state
+    end
+  end
+
+  defp show_help(state) do
+    %{state | transcript: Transcript.show_help(state.transcript)}
+  end
+
+  defp start_turn(state, prompt) do
+    set_session_title(state.flags, prompt)
+
+    Component.update(state.flags, fn f ->
+      %{f | is_responding: true, show_thought_record: false}
+    end)
+
+    transcript =
+      state.transcript
+      |> Transcript.reset_streaming()
+      |> Transcript.add_user_message(prompt)
+
+    Loader.set_message(state.loader, "Thinking...")
+    Loader.set_indicator(state.loader, nil)
+    Editor.set_disable_submit(state.editor, true)
+    Agent.prompt(state.agent, prompt)
+    Tui.request_render(state.tui)
+
+    %{state | transcript: transcript, turn_start: Message.now()}
+  end
+
+  defp finish_turn(state, aborted) do
+    Loader.stop(state.loader)
+    Loader.set_indicator(state.loader, %Indicator{frames: [], interval_ms: 0})
+
+    Loader.set_message(
+      state.loader,
+      Fmt.yellow("✻") <>
+        Fmt.dim(
+          " Thought (" <>
+            Fmt.format_short_duration(Message.now() - state.turn_start) <>
+            ")"
+        ) <>
+        if(aborted, do: Fmt.red(" · aborted"), else: "")
+    )
+
+    Component.update(state.flags, fn f ->
+      %{f | show_thought_record: true, is_responding: false}
+    end)
+
+    transcript = Transcript.reset_streaming(state.transcript)
+    Editor.set_disable_submit(state.editor, false)
+    Tui.request_render(state.tui)
+    %{state | transcript: transcript}
+  end
+
+  defp clear_conversation(state) do
+    transcript = Transcript.reset(state.transcript)
+    Agent.reset(state.agent)
+
+    Component.update(state.flags, fn f ->
+      %{
+        f
+        | session_title: "New session",
+          session_start: Message.now(),
+          show_thought_record: false
+      }
+    end)
+
+    %{state | transcript: transcript}
+  end
+
+  defp handle_escape(state) do
+    f = Component.state(state.flags)
+
+    if escape_stops_agent(f.is_responding, f.palette_open, "\e") do
+      Agent.abort(state.agent)
+      transcript = Transcript.add_aborted(state.transcript)
+      state = finish_turn(state, true)
+      %{state | transcript: transcript, muted: true}
+    else
+      state
+    end
+  end
+
+  defp handle_agent_event(state, :agent_start), do: %{state | muted: false}
+
+  defp handle_agent_event(state, {:agent_end, _result}) do
+    if Component.state(state.flags).is_responding do
+      finish_turn(state, false)
+    else
+      state
+    end
+  end
+
+  defp handle_agent_event(state, event) do
+    if state.muted do
+      state
+    else
+      %{state | transcript: Transcript.handle_event(state.transcript, event)}
+    end
+  end
+
+  defp toggle_palette(state) do
+    if Component.state(state.flags).palette_open do
+      close_palette(state)
+    else
+      open_palette(state, "")
+    end
+  end
+
+  defp open_palette(state, filter) do
+    Component.update(state.flags, &%{&1 | palette_open: true})
+    TuiAltScreen.set_scroll_keys_enabled(state.tui, false)
+    Input.set_value(PaletteView.filter(state.palette), filter)
+    SelectList.set_filter(PaletteView.list(state.palette), filter)
+    Tui.set_focus(state.tui, state.palette)
+    Tui.request_render(state.tui)
+    state
+  end
+
+  defp close_palette(state) do
+    Component.update(state.flags, &%{&1 | palette_open: false})
+    TuiAltScreen.set_scroll_keys_enabled(state.tui, true)
+    Tui.set_focus(state.tui, state.editor)
+    Tui.request_render(state.tui)
+    state
+  end
+
+  defp set_session_title(flags, prompt) do
+    if Component.state(flags).session_title == "New session" do
+      first_line =
+        prompt
+        |> String.split("\n")
+        |> List.first("")
+        |> String.trim()
+
+      if first_line != "" do
+        Component.update(flags, fn f ->
+          %{
+            f
+            | session_title:
+                Utils.truncate_to_width(first_line, 80, ellipsis: "…")
+          }
+        end)
+      end
+    end
+  end
+
+  defp usage_stats(agent) do
+    Agent.messages(agent)
+    |> Enum.reduce({0, 0.0}, fn
+      %AssistantMessage{usage: usage}, {tokens, cost} ->
+        tokens =
+          if usage.total_tokens > 0, do: usage.total_tokens, else: tokens
+
+        {tokens, cost + usage.cost_usd}
+
+      _message, acc ->
+        acc
+    end)
   end
 
   defp build_tools do
@@ -410,16 +517,5 @@ defmodule Baymax.App do
     end
   end
 
-  defp wait_until_not_streaming(agent) do
-    if Agent.get_is_streaming(agent) do
-      Process.sleep(10)
-      wait_until_not_streaming(agent)
-    end
-  end
-
-  defp ticker_loop(tui) do
-    Process.sleep(1000)
-    Tui.request_render(tui)
-    ticker_loop(tui)
-  end
+  defp schedule_tick, do: Process.send_after(self(), :tick, 1000)
 end

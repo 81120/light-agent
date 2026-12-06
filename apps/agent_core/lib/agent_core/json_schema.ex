@@ -3,23 +3,23 @@ defmodule AgentCore.JsonSchema do
 
   alias AgentCore.Tool
 
-  def type_matches("object", value), do: is_map(value)
-  def type_matches("array", value), do: is_list(value)
-  def type_matches("string", value), do: is_binary(value)
-  def type_matches("number", value), do: is_number(value)
+  defp type_matches("object", value), do: is_map(value)
+  defp type_matches("array", value), do: is_list(value)
+  defp type_matches("string", value), do: is_binary(value)
+  defp type_matches("number", value), do: is_number(value)
 
-  def type_matches("integer", value) when is_integer(value), do: true
+  defp type_matches("integer", value) when is_integer(value), do: true
 
-  def type_matches("integer", value) when is_float(value),
+  defp type_matches("integer", value) when is_float(value),
     do: value == trunc(value)
 
-  def type_matches("integer", _value), do: false
+  defp type_matches("integer", _value), do: false
 
-  def type_matches("boolean", value), do: is_boolean(value)
-  def type_matches("null", value), do: is_nil(value)
-  def type_matches(_expected, _value), do: true
+  defp type_matches("boolean", value), do: is_boolean(value)
+  defp type_matches("null", value), do: is_nil(value)
+  defp type_matches(_expected, _value), do: true
 
-  def validate_type(path, expected, value) do
+  defp validate_type(path, expected, value) do
     raw_types =
       cond do
         is_binary(expected) -> [expected]
@@ -46,7 +46,7 @@ defmodule AgentCore.JsonSchema do
     end
   end
 
-  def validate(schema, value, path) when is_map(schema) do
+  defp validate(schema, value, path) when is_map(schema) do
     errors =
       []
       |> prepend_if(Map.get(schema, "type"), fn t ->
@@ -70,7 +70,7 @@ defmodule AgentCore.JsonSchema do
     Enum.reverse(errors)
   end
 
-  def validate(_schema, _value, _path), do: []
+  defp validate(_schema, _value, _path), do: []
 
   def validate_arguments(%Tool{} = tool, args) when is_map(args) do
     case validate(tool.parameters, args, "$") do

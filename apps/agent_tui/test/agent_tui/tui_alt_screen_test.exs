@@ -3,6 +3,7 @@ defmodule AgentTui.TuiAltScreenTest do
 
   alias AgentTui.{
     Box,
+    Component,
     Composer,
     Editor,
     Layout,
@@ -16,28 +17,24 @@ defmodule AgentTui.TuiAltScreenTest do
   }
 
   defmodule InputRecorder do
-    def new do
-      AgentTui.Component.new(__MODULE__, %{received: AgentTui.Ref.new("")})
-    end
+    def init(_opts), do: %{received: ""}
 
-    def render(_component, _width), do: []
+    def render(state, _width, _env), do: {[], state}
 
-    def handle_input(component, data) do
-      %{received: ref} = AgentTui.Component.state(component)
-      AgentTui.Ref.update(ref, &(&1 <> data))
-    end
-
-    def received(component) do
-      AgentTui.Ref.get(AgentTui.Component.state(component).received)
-    end
+    def handle_input(state, data, _env),
+      do: %{state | received: state.received <> data}
   end
 
-  defp make_vt(width, height), do: VirtualTerminal.new(width, height)
+  defp make_vt(width, height) do
+    {:ok, vt} = VirtualTerminal.start_link(width, height)
+    vt
+  end
 
-  defp layout_text(s), do: Text.new(text_value: s, padding_x: 0, padding_y: 0)
+  defp layout_text(tui, s),
+    do: Text.new(tui, text_value: s, padding_x: 0, padding_y: 0)
 
   defp plain_editor_theme,
-    do: %Editor.EditorTheme{et_border_color: fn s -> s end}
+    do: %Editor.EditorTheme{border_color: fn s -> s end}
 
   defp count_occurrences(s, sub) do
     length(String.split(s, sub)) - 1
@@ -45,7 +42,7 @@ defmodule AgentTui.TuiAltScreenTest do
 
   test "enter exit" do
     vt = make_vt(40, 12)
-    t = TuiAltScreen.new(vt)
+    {:ok, t} = TuiAltScreen.start_link(vt)
     Tui.start(t)
     Tui.stop(t)
     out = VirtualTerminal.get_output(vt)
@@ -59,8 +56,8 @@ defmodule AgentTui.TuiAltScreenTest do
 
   test "render" do
     vt = make_vt(40, 12)
-    t = TuiAltScreen.new(vt)
-    text = Text.new(text_value: "hello", padding_x: 0, padding_y: 0)
+    {:ok, t} = TuiAltScreen.start_link(vt)
+    text = Text.new(t, text_value: "hello", padding_x: 0, padding_y: 0)
     TuiAltScreen.set_layout_tree(t, {:leaf, text})
     Tui.start(t)
     Tui.render_now(t)
@@ -80,8 +77,8 @@ defmodule AgentTui.TuiAltScreenTest do
 
   test "default style" do
     vt = make_vt(20, 3)
-    t = TuiAltScreen.new(vt)
-    text = Text.new(text_value: "hi", padding_x: 0, padding_y: 0)
+    {:ok, t} = TuiAltScreen.start_link(vt)
+    text = Text.new(t, text_value: "hi", padding_x: 0, padding_y: 0)
     TuiAltScreen.set_default_style(t, Theme.default_style())
     TuiAltScreen.set_layout_tree(t, {:leaf, text})
     Tui.start(t)
@@ -89,19 +86,22 @@ defmodule AgentTui.TuiAltScreenTest do
     out = VirtualTerminal.get_output(vt)
     assert String.contains?(out, Theme.bg_code(Theme.default_bg_color()))
     assert String.contains?(out, Theme.fg_code(Theme.default_fg_color()))
-    assert count_occurrences(out, Theme.bg_code(Theme.default_bg_color())) == 6
+
+    assert count_occurrences(out, Theme.bg_code(Theme.default_bg_color())) ==
+             6
+
     Tui.stop(t)
   end
 
   test "scroll keys" do
     vt = make_vt(40, 12)
-    t = TuiAltScreen.new(vt)
+    {:ok, t} = TuiAltScreen.start_link(vt)
     content = Enum.map_join(0..19, "\n", &"line#{&1}")
-    sv = ScrollView.new()
+    sv = ScrollView.new(t)
 
     TuiAltScreen.set_layout_tree(
       t,
-      {:scroll, {:leaf, layout_text(content)}, sv}
+      {:scroll, {:leaf, layout_text(t, content)}, sv}
     )
 
     Tui.start(t)
@@ -123,13 +123,13 @@ defmodule AgentTui.TuiAltScreenTest do
 
   test "chat layout scroll" do
     vt = make_vt(60, 20)
-    t = TuiAltScreen.new(vt)
+    {:ok, t} = TuiAltScreen.start_link(vt)
     content = Enum.map_join(0..59, "\n", &"msg#{&1}")
-    sv = ScrollView.new()
-    transcript_box = Box.new(padding_x: 2, padding_y: 1)
-    Box.add_child(transcript_box, layout_text(content))
+    sv = ScrollView.new(t)
+    transcript_box = Box.new(t, padding_x: 2, padding_y: 1)
+    Box.add_child(transcript_box, layout_text(t, content))
     editor = Editor.new(t, plain_editor_theme(), show_borders: false)
-    composer = Composer.new(child: editor)
+    composer = Composer.new(t, child: editor)
 
     TuiAltScreen.set_layout_tree(
       t,
@@ -141,7 +141,7 @@ defmodule AgentTui.TuiAltScreenTest do
               Layout.opts(grow: 1, basis: 1)},
              {{:leaf, composer}, Layout.default_opts()}
            ]}, Layout.opts(grow: 1, basis: 1)},
-         {{:leaf, layout_text("sidebar")}, Layout.opts(basis: 20, shrink: 0)}
+         {{:leaf, layout_text(t, "sidebar")}, Layout.opts(basis: 20, shrink: 0)}
        ]}
     )
 
@@ -171,16 +171,16 @@ defmodule AgentTui.TuiAltScreenTest do
 
   test "mouse wheel" do
     vt = make_vt(40, 12)
-    t = TuiAltScreen.new(vt)
+    {:ok, t} = TuiAltScreen.start_link(vt)
     content = Enum.map_join(0..19, "\n", &"line#{&1}")
-    sv = ScrollView.new()
+    sv = ScrollView.new(t)
 
     TuiAltScreen.set_layout_tree(
       t,
-      {:scroll, {:leaf, layout_text(content)}, sv}
+      {:scroll, {:leaf, layout_text(t, content)}, sv}
     )
 
-    recorder = InputRecorder.new()
+    recorder = Tui.register(t, InputRecorder)
     Tui.set_focus(t, recorder)
     Tui.start(t)
     Tui.render_now(t)
@@ -194,7 +194,7 @@ defmodule AgentTui.TuiAltScreenTest do
     VirtualTerminal.inject_input(vt, "\e[<64;5;3m")
     assert ScrollView.scroll_top(sv) == bottom_top
     VirtualTerminal.inject_input(vt, "\e[<0;5;3M")
-    assert InputRecorder.received(recorder) == ""
+    assert Component.state(recorder).received == ""
     VirtualTerminal.inject_input(vt, "\e[<65;5;3M")
     assert ScrollView.scroll_top(sv) == bottom_top
     VirtualTerminal.inject_input(vt, "\e[M`!!")
@@ -202,9 +202,9 @@ defmodule AgentTui.TuiAltScreenTest do
     VirtualTerminal.inject_input(vt, "\e[Ma!!")
     assert ScrollView.scroll_top(sv) == bottom_top
     VirtualTerminal.inject_input(vt, "\e[M !!")
-    assert InputRecorder.received(recorder) == ""
+    assert Component.state(recorder).received == ""
     VirtualTerminal.inject_input(vt, "x")
-    assert InputRecorder.received(recorder) == "x"
+    assert Component.state(recorder).received == "x"
     Tui.stop(t)
 
     assert String.contains?(

@@ -1,39 +1,116 @@
 defmodule AgentCore.Agent do
   @moduledoc false
 
-  alias AgentCore.{JsonSchema, Ref, Signal, Tool, Types}
+  use GenServer
 
-  alias AgentCore.Types.{
-    AfterToolCallContext,
-    AssistantMessage,
-    BeforeToolCallContext,
-    LlmContext,
-    LoopConfig,
-    StreamOptions,
-    SystemMessage,
-    ToolContext,
-    ToolResult,
-    ToolResultMessage,
-    ToolResultUpdate,
-    TurnContext,
-    Usage
-  }
+  alias AgentCore.{LlmContext, Loop, Message, Model, Signal, StreamOptions}
+  alias AgentCore.Message.{AssistantMessage, SystemMessage}
 
-  defstruct [:ref]
-
-  defmodule PreparedCall do
+  defmodule Queue do
     @moduledoc false
-    @enforce_keys [:pc_call, :pc_tool, :pc_error, :pc_blocked, :pc_terminate]
-    defstruct [:pc_call, :pc_tool, :pc_error, :pc_blocked, :pc_terminate]
+    defstruct [:items, :mode]
   end
 
-  defmodule ToolOutcome do
+  defmodule State do
     @moduledoc false
-    @enforce_keys [:oc_call, :oc_result, :oc_is_error, :oc_duration]
-    defstruct [:oc_call, :oc_result, :oc_is_error, :oc_duration]
+
+    defstruct [
+      :model,
+      :tools,
+      :messages,
+      :system_prompt,
+      :streaming_message,
+      :error_message,
+      :convert_to_llm,
+      :transform_context,
+      :stream_fn,
+      :get_api_key,
+      :api_key,
+      :temperature,
+      :session_id,
+      :before_tool_call,
+      :after_tool_call,
+      :finish_turn,
+      :tool_execution,
+      :max_turns,
+      :steering,
+      :follow_up,
+      :active_signal,
+      :run_ref,
+      :last_result,
+      listeners: [],
+      next_listener_id: 0,
+      is_streaming: false,
+      waiters: []
+    ]
   end
 
-  def create(opts) do
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+  end
+
+  def subscribe(agent, listener) do
+    id = GenServer.call(agent, {:subscribe, listener})
+
+    fn -> GenServer.cast(agent, {:unsubscribe, id}) end
+  end
+
+  def steer(agent, message),
+    do: GenServer.call(agent, {:enqueue, :steering, message})
+
+  def follow_up(agent, message),
+    do: GenServer.call(agent, {:enqueue, :follow_up, message})
+
+  def clear_steering_queue(agent),
+    do: GenServer.call(agent, {:clear_queue, :steering})
+
+  def clear_follow_up_queue(agent),
+    do: GenServer.call(agent, {:clear_queue, :follow_up})
+
+  def clear_all_queues(agent) do
+    clear_steering_queue(agent)
+    clear_follow_up_queue(agent)
+  end
+
+  def peek_queued_messages(agent),
+    do: GenServer.call(agent, :peek_queued_messages)
+
+  def set_steering_mode(agent, mode),
+    do: GenServer.call(agent, {:set_queue_mode, :steering, mode})
+
+  def set_follow_up_mode(agent, mode),
+    do: GenServer.call(agent, {:set_queue_mode, :follow_up, mode})
+
+  def abort(agent), do: GenServer.call(agent, :abort)
+
+  def reset(agent), do: GenServer.call(agent, :reset)
+
+  def messages(agent), do: GenServer.call(agent, :messages)
+  def tools(agent), do: GenServer.call(agent, :tools)
+  def streaming?(agent), do: GenServer.call(agent, :streaming?)
+  def error(agent), do: GenServer.call(agent, :error)
+
+  def prompt(agent, text), do: prompt_message(agent, Message.user(text))
+
+  def prompt_message(agent, message), do: run(agent, [message])
+
+  def prompt_sync(agent, text),
+    do: prompt_message_sync(agent, Message.user(text))
+
+  def prompt_message_sync(agent, message) do
+    prompt_message(agent, message)
+    await_run(agent)
+  end
+
+  def continue(agent), do: run_continue(agent)
+
+  def continue_sync(agent) do
+    continue(agent)
+    await_run(agent)
+  end
+
+  @impl true
+  def init(opts) do
     stream_fn = Keyword.fetch!(opts, :stream_fn)
     system_prompt = Keyword.get(opts, :system_prompt, "")
     messages = Keyword.get(opts, :messages, [])
@@ -44,1136 +121,393 @@ defmodule AgentCore.Agent do
           messages
 
         _ when system_prompt != "" ->
-          [Types.system(system_prompt) | messages]
+          [Message.system(system_prompt) | messages]
 
         _ ->
           messages
       end
 
-    state = %{
-      model: Keyword.get(opts, :model, Types.Model.default()),
-      thinking_level: Keyword.get(opts, :thinking_level, "off"),
-      tools: Keyword.get(opts, :tools, []),
-      messages: initial_messages,
-      system_prompt: system_prompt,
-      is_streaming: false,
-      streaming_message: nil,
-      error_message: nil,
-      convert_to_llm:
-        Keyword.get(opts, :convert_to_llm, &Types.default_convert_to_llm/1),
-      transform_context: Keyword.get(opts, :transform_context),
-      stream_fn: stream_fn,
-      get_api_key: Keyword.get(opts, :get_api_key),
-      api_key: Keyword.get(opts, :api_key),
-      temperature: Keyword.get(opts, :temperature),
-      session_id: Keyword.get(opts, :session_id),
-      before_tool_call: Keyword.get(opts, :before_tool_call),
-      after_tool_call: Keyword.get(opts, :after_tool_call),
-      finish_turn: Keyword.get(opts, :finish_turn),
-      tool_execution: Keyword.get(opts, :tool_execution, :parallel),
-      max_turns: Keyword.get(opts, :max_turns, 100),
-      listeners: [],
-      next_listener_id: 0,
-      steering: make_queue(Keyword.get(opts, :steering_mode, :one_at_a_time)),
-      follow_up: make_queue(Keyword.get(opts, :follow_up_mode, :one_at_a_time)),
-      active_signal: nil
-    }
-
-    %__MODULE__{ref: Ref.new(state)}
+    {:ok,
+     %State{
+       model: Keyword.get(opts, :model, Model.default()),
+       tools: Keyword.get(opts, :tools, []),
+       messages: initial_messages,
+       system_prompt: system_prompt,
+       streaming_message: nil,
+       error_message: nil,
+       convert_to_llm:
+         Keyword.get(opts, :convert_to_llm, &Message.default_convert_to_llm/1),
+       transform_context: Keyword.get(opts, :transform_context),
+       stream_fn: stream_fn,
+       get_api_key: Keyword.get(opts, :get_api_key),
+       api_key: Keyword.get(opts, :api_key),
+       temperature: Keyword.get(opts, :temperature),
+       session_id: Keyword.get(opts, :session_id),
+       before_tool_call: Keyword.get(opts, :before_tool_call),
+       after_tool_call: Keyword.get(opts, :after_tool_call),
+       finish_turn: Keyword.get(opts, :finish_turn),
+       tool_execution: Keyword.get(opts, :tool_execution, :parallel),
+       max_turns: Keyword.get(opts, :max_turns, 100),
+       steering: %Queue{
+         items: [],
+         mode: Keyword.get(opts, :steering_mode, :one_at_a_time)
+       },
+       follow_up: %Queue{
+         items: [],
+         mode: Keyword.get(opts, :follow_up_mode, :one_at_a_time)
+       },
+       active_signal: nil,
+       run_ref: nil,
+       last_result: nil
+     }}
   end
 
-  def subscribe(agent, listener) do
-    state = get_state(agent)
+  @impl true
+  def handle_call({:subscribe, listener}, _from, state) do
     id = state.next_listener_id
 
-    put_state(agent, %{
-      state
-      | next_listener_id: id + 1,
-        listeners: state.listeners ++ [{id, listener}]
-    })
-
-    fn ->
-      update_state(agent, fn state ->
-        %{
-          state
-          | listeners:
-              Enum.reject(state.listeners, fn {lid, _} -> lid == id end)
-        }
-      end)
-    end
+    {:reply, id,
+     %{
+       state
+       | next_listener_id: id + 1,
+         listeners: state.listeners ++ [{id, listener}]
+     }}
   end
 
-  def steer(agent, message), do: queue_append(agent, :steering, message)
-
-  def follow_up(agent, message), do: queue_append(agent, :follow_up, message)
-
-  def clear_steering_queue(agent), do: queue_clear(agent, :steering)
-
-  def clear_follow_up_queue(agent), do: queue_clear(agent, :follow_up)
-
-  def clear_all_queues(agent) do
-    clear_steering_queue(agent)
-    clear_follow_up_queue(agent)
+  @impl true
+  def handle_call({:enqueue, key, message}, _from, state) do
+    queue = Map.fetch!(state, key)
+    {:reply, :ok, %{state | key => %{queue | items: queue.items ++ [message]}}}
   end
 
-  def peek_queued_messages(agent) do
-    state = get_state(agent)
-    queue_peek(state.steering) ++ queue_peek(state.follow_up)
+  def handle_call({:clear_queue, key}, _from, state) do
+    queue = Map.fetch!(state, key)
+    {:reply, :ok, %{state | key => %{queue | items: []}}}
   end
 
-  def abort(agent) do
-    case get_state(agent).active_signal do
-      nil -> :ok
-      signal -> Signal.abort(signal)
-    end
+  def handle_call({:set_queue_mode, key, mode}, _from, state) do
+    queue = Map.fetch!(state, key)
+    {:reply, :ok, %{state | key => %{queue | mode: mode}}}
   end
 
-  def set_steering_mode(agent, mode), do: set_queue_mode(agent, :steering, mode)
-
-  def set_follow_up_mode(agent, mode),
-    do: set_queue_mode(agent, :follow_up, mode)
-
-  def reset(agent) do
-    update_state(agent, fn state ->
-      messages =
-        if state.system_prompt == "" do
-          []
-        else
-          [Types.system(state.system_prompt)]
-        end
-
-      %{state | messages: messages, streaming_message: nil, error_message: nil}
-    end)
-
-    clear_all_queues(agent)
+  def handle_call({:drain_queue, key}, _from, state) do
+    {drained, state} = drain_state(state, key)
+    {:reply, drained, state}
   end
 
-  def get_messages(agent), do: get_state(agent).messages
-  def get_tools(agent), do: get_state(agent).tools
-  def get_is_streaming(agent), do: get_state(agent).is_streaming
-  def get_streaming_message(agent), do: get_state(agent).streaming_message
-  def get_error_message(agent), do: get_state(agent).error_message
-
-  def prompt_message(agent, message), do: run_internal(agent, [message], false)
-
-  def prompt(agent, text), do: prompt_message(agent, Types.user(text))
-
-  def prompt_parts(agent, parts),
-    do: prompt_message(agent, Types.user_parts(parts))
-
-  def prompt_messages(agent, messages), do: run_internal(agent, messages, false)
-
-  def continue_(agent) do
-    state = get_state(agent)
-
-    case Enum.reverse(state.messages) do
-      [] ->
-        raise ArgumentError, "Cannot continue: no messages in context"
-
-      [%AssistantMessage{} | _] ->
-        queue_key =
-          if queue_peek(state.steering) != [], do: :steering, else: :follow_up
-
-        batch = drain_queue(agent, queue_key)
-
-        if batch == [] do
-          raise ArgumentError, "Cannot continue from an assistant message"
-        else
-          run_internal(agent, batch, false)
-        end
-
-      _ ->
-        run_internal(agent, [], true)
-    end
+  def handle_call(:peek_queued_messages, _from, state) do
+    {:reply, queue_peek(state.steering) ++ queue_peek(state.follow_up), state}
   end
 
-  def run_agent_loop(config, context, signal, emit, prompts) do
-    context_messages = Ref.new(Enum.reverse(context.messages))
-    new_messages = Ref.new([])
-    emit.(:agent_start)
-    emit.(:turn_start)
-
-    Enum.each(prompts, fn message ->
-      add_message(context_messages, message)
-      add_message(new_messages, message)
-      emit_message(emit, message)
-    end)
-
-    run_loop(
-      config,
-      context_messages,
-      new_messages,
-      context.tools,
-      signal,
-      emit
-    )
-
-    result = snapshot(new_messages)
-    emit.({:agent_end, result})
-    result
+  def handle_call(:abort, _from, state) do
+    if state.active_signal, do: Signal.abort(state.active_signal)
+    {:reply, :ok, state}
   end
 
-  def run_agent_loop_continue(config, context, signal, emit) do
-    case context.messages do
-      [] ->
-        raise ArgumentError, "Cannot continue: no messages in context"
-
-      messages ->
-        case Enum.reverse(messages) do
-          [%AssistantMessage{} | _] ->
-            raise ArgumentError, "Cannot continue from an assistant message"
-
-          _ ->
-            context_messages = Ref.new(Enum.reverse(messages))
-            new_messages = Ref.new([])
-            emit.(:agent_start)
-            emit.(:turn_start)
-
-            run_loop(
-              config,
-              context_messages,
-              new_messages,
-              context.tools,
-              signal,
-              emit
-            )
-
-            result = snapshot(new_messages)
-            emit.({:agent_end, result})
-            result
-        end
-    end
-  end
-
-  defp run_loop(config, context_messages, new_messages, tools, signal, emit) do
-    ls = %{
-      config: config,
-      context_messages: context_messages,
-      new_messages: new_messages,
-      tools: tools,
-      signal: signal,
-      emit: emit,
-      pending: get_steering(config),
-      explicit_continuation: false,
-      turns: 0,
-      stop: false,
-      first: true,
-      has_more: false
-    }
-
-    outer(ls)
-  end
-
-  defp outer(%{stop: true} = _ls), do: :ok
-
-  defp outer(ls) do
-    ls = %{ls | has_more: false}
-    ls = while_loop(ls)
-
-    if ls.stop do
-      :ok
-    else
-      follow_ups = get_follow_ups(ls.config)
-
-      cond do
-        follow_ups != [] ->
-          outer(%{ls | explicit_continuation: false, pending: follow_ups})
-
-        ls.explicit_continuation ->
-          outer(%{ls | explicit_continuation: false})
-
-        true ->
-          :ok
-      end
-    end
-  end
-
-  defp while_loop(ls) do
-    if not ls.stop and (ls.first or ls.has_more or ls.pending != []) do
-      ls |> loop_body() |> while_loop()
-    else
-      ls
-    end
-  end
-
-  defp loop_body(ls) do
-    is_first = ls.first
-    ls = %{ls | first: false}
-    if not is_first, do: ls.emit.(:turn_start)
-
-    if ls.turns >= ls.config.max_turns do
-      message =
-        error_assistant_message(
-          ls.config.model,
-          :error,
-          "Maximum number of turns (#{ls.config.max_turns}) exceeded"
-        )
-
-      append(ls, message)
-      emit_message(ls.emit, message)
-      ls.emit.({:turn_end, message, []})
-      %{ls | stop: true}
-    else
-      ls = %{ls | turns: ls.turns + 1}
-      queued = Enum.reverse(ls.pending)
-      ls = %{ls | pending: []}
-
-      Enum.each(queued, fn message ->
-        append(ls, message)
-        emit_message(ls.emit, message)
-      end)
-
-      assistant =
-        stream_assistant_response(
-          ls.config,
-          ls.context_messages,
-          ls.signal,
-          ls.emit,
-          ls.tools
-        )
-
-      add_message(ls.new_messages, assistant)
-
-      if assistant.stop_reason in [:error, :aborted] do
-        turn = %TurnContext{
-          turn_message: assistant,
-          turn_tool_results: [],
-          turn_context: current_context(ls),
-          turn_new_messages: snapshot(ls.new_messages)
-        }
-
-        call_finish_turn(ls, turn)
-        ls.emit.({:turn_end, assistant, []})
-        %{ls | stop: true}
+  def handle_call(:reset, _from, state) do
+    messages =
+      if state.system_prompt == "" do
+        []
       else
-        tool_calls = Types.assistant_tool_calls(assistant.content)
-
-        outcomes =
-          cond do
-            tool_calls == [] ->
-              []
-
-            assistant.stop_reason == :length ->
-              fail_truncated_tool_calls(ls.emit, tool_calls)
-
-            true ->
-              execute_tool_calls(
-                ls.config,
-                assistant,
-                current_context(ls),
-                ls.signal,
-                ls.emit,
-                tool_calls
-              )
-          end
-
-        batch_terminate =
-          outcomes != [] and Enum.all?(outcomes, & &1.oc_result.terminate)
-
-        tool_results = Enum.map(outcomes, &tool_result_message_of_outcome/1)
-
-        Enum.each(tool_results, fn result ->
-          append(ls, result)
-          emit_message(ls.emit, result)
-        end)
-
-        turn = %TurnContext{
-          turn_message: assistant,
-          turn_tool_results: tool_results,
-          turn_context: current_context(ls),
-          turn_new_messages: snapshot(ls.new_messages)
-        }
-
-        decision = call_finish_turn(ls, turn)
-        ls.emit.({:turn_end, assistant, tool_results})
-
-        case decision do
-          :end ->
-            %{ls | stop: true}
-
-          _ ->
-            explicit_continuation = decision == :continue
-            pending = get_steering(ls.config)
-            more = not batch_terminate and outcomes != []
-
-            explicit_continuation =
-              if more or pending != [], do: false, else: explicit_continuation
-
-            %{
-              ls
-              | explicit_continuation: explicit_continuation,
-                pending: pending,
-                has_more: more
-            }
-        end
+        [Message.system(state.system_prompt)]
       end
-    end
+
+    {:reply, :ok,
+     %{
+       state
+       | messages: messages,
+         streaming_message: nil,
+         error_message: nil,
+         steering: %{state.steering | items: []},
+         follow_up: %{state.follow_up | items: []}
+     }}
   end
 
-  defp get_steering(config) do
-    case config.get_steering_messages do
-      nil -> []
-      get -> get.()
-    end
-  end
+  def handle_call(:messages, _from, state), do: {:reply, state.messages, state}
+  def handle_call(:tools, _from, state), do: {:reply, state.tools, state}
 
-  defp get_follow_ups(config) do
-    case config.get_follow_up_messages do
-      nil -> []
-      get -> get.()
-    end
-  end
+  def handle_call(:streaming?, _from, state),
+    do: {:reply, state.is_streaming, state}
 
-  defp call_finish_turn(ls, turn) do
-    case ls.config.finish_turn do
-      nil -> nil
-      finish -> finish.(turn, ls.signal)
-    end
-  end
+  def handle_call(:error, _from, state),
+    do: {:reply, state.error_message, state}
 
-  defp add_message(cell, message), do: Ref.update(cell, &[message | &1])
-
-  defp replace_head(cell, value) do
-    Ref.update(cell, fn
-      [_ | rest] -> [value | rest]
-      [] -> [value]
-    end)
-  end
-
-  defp snapshot(cell), do: cell |> Ref.get() |> Enum.reverse()
-
-  defp append(ls, message) do
-    add_message(ls.context_messages, message)
-    add_message(ls.new_messages, message)
-  end
-
-  defp current_context(ls) do
-    %LlmContext{messages: snapshot(ls.context_messages), tools: ls.tools}
-  end
-
-  defp emit_message(emit, message) do
-    emit.({:message_start, message})
-    emit.({:message_end, message})
-  end
-
-  defp error_assistant_message(model, reason, message) do
-    %AssistantMessage{
-      content: [],
-      api: model.api,
-      provider: model.provider,
-      model: model.model_id,
-      usage: Usage.empty(),
-      stop_reason: reason,
-      error_message: message,
-      timestamp: Types.now()
-    }
-  end
-
-  defp partial_of_event({:assistant_start, message}), do: message
-  defp partial_of_event({:text_start, _idx, partial}), do: partial
-  defp partial_of_event({:text_delta, _idx, _delta, partial}), do: partial
-  defp partial_of_event({:text_end, _idx, _content, partial}), do: partial
-  defp partial_of_event({:thinking_start, _idx, partial}), do: partial
-  defp partial_of_event({:thinking_delta, _idx, _delta, partial}), do: partial
-  defp partial_of_event({:thinking_end, _idx, _content, partial}), do: partial
-  defp partial_of_event({:toolcall_start, _idx, partial}), do: partial
-  defp partial_of_event({:toolcall_delta, _idx, _delta, partial}), do: partial
-  defp partial_of_event({:toolcall_end, _idx, _tool_call, partial}), do: partial
-  defp partial_of_event(_event), do: nil
-
-  defp stream_assistant_response(config, context_messages, signal, emit, tools) do
-    if Signal.aborted?(signal) do
-      message =
-        error_assistant_message(config.model, :aborted, "Operation aborted")
-
-      add_message(context_messages, message)
-      emit.({:message_start, message})
-      emit.({:message_end, message})
-      message
+  def handle_call({:prompt, prompts}, _from, state) do
+    if state.is_streaming do
+      {:reply, {:error, "Agent is already streaming"}, state}
     else
-      transcript = snapshot(context_messages)
+      {:reply, :ok, spawn_run(state, prompts)}
+    end
+  end
 
-      transcript =
-        case config.transform_context do
-          nil -> transcript
-          transform -> transform.(transcript, signal)
-        end
+  def handle_call(:continue, _from, state) do
+    if state.is_streaming do
+      {:reply, {:error, "Agent is already streaming"}, state}
+    else
+      case Enum.reverse(state.messages) do
+        [] ->
+          {:reply, {:error, "Cannot continue: no messages in context"}, state}
 
-      llm_messages = config.convert_to_llm.(transcript)
-      partial = Ref.new(nil)
+        [%AssistantMessage{} | _] ->
+          key =
+            if queue_peek(state.steering) != [], do: :steering, else: :follow_up
 
-      on_event = fn event ->
-        case event do
-          {:assistant_done, _, _} ->
-            :ok
+          {batch, state} = drain_state(state, key)
 
-          {:assistant_error, _, _} ->
-            :ok
-
-          _ ->
-            case partial_of_event(event) do
-              nil ->
-                :ok
-
-              message ->
-                case Ref.get(partial) do
-                  nil ->
-                    add_message(context_messages, message)
-                    emit.({:message_start, message})
-
-                  _ ->
-                    replace_head(context_messages, message)
-                    emit.({:message_update, message, event})
-                end
-
-                Ref.put(partial, message)
-            end
-        end
-      end
-
-      final =
-        try do
-          config.stream_fn.(
-            config.model,
-            %LlmContext{messages: llm_messages, tools: tools},
-            %{config.stream_options | signal: signal},
-            on_event
-          )
-        rescue
-          error ->
-            reason = if Signal.aborted?(signal), do: :aborted, else: :error
-
-            error_assistant_message(
-              config.model,
-              reason,
-              Exception.message(error)
-            )
-        end
-
-      case Ref.get(partial) do
-        nil ->
-          add_message(context_messages, final)
-          emit.({:message_start, final})
+          if batch == [] do
+            {:reply, {:error, "Cannot continue from an assistant message"},
+             state}
+          else
+            {:reply, :ok, spawn_run(state, batch)}
+          end
 
         _ ->
-          replace_head(context_messages, final)
+          {:reply, :ok, spawn_run(state, [])}
+      end
+    end
+  end
+
+  def handle_call(:await_run, _from, %{run_ref: nil} = state),
+    do: {:reply, {:ok, state.last_result}, state}
+
+  def handle_call(:await_run, from, state),
+    do: {:noreply, %{state | waiters: [from | state.waiters]}}
+
+  @impl true
+  def handle_cast({:unsubscribe, id}, state) do
+    {:noreply,
+     %{state | listeners: Enum.reject(state.listeners, &match?({^id, _}, &1))}}
+  end
+
+  @impl true
+  def handle_info({:loop_event, event}, state) do
+    {:noreply, state |> apply_event(event) |> fan_out(event)}
+  end
+
+  def handle_info({:stream_event, event}, state) do
+    case Loop.partial(event) do
+      nil ->
+        {:noreply, state}
+
+      message ->
+        case state.streaming_message do
+          nil ->
+            state = %{state | streaming_message: message}
+            {:noreply, fan_out(state, {:message_start, message})}
+
+          _partial ->
+            state = %{state | streaming_message: message}
+            {:noreply, fan_out(state, {:message_update, message, event})}
+        end
+    end
+  end
+
+  def handle_info({:run_finished, result}, state) do
+    state = cleanup_run(state)
+
+    {reply, state} =
+      case result do
+        {:ok, new_messages} ->
+          {{:ok, new_messages}, %{state | last_result: new_messages}}
+
+        {:raised, error, stacktrace} ->
+          {{:raised, error, stacktrace},
+           %{
+             state
+             | last_result: [],
+               error_message: Exception.message(error)
+           }}
       end
 
-      emit.({:message_end, final})
-      final
+    state = reply_waiters(state, reply)
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{run_ref: ref} = state) do
+    state = cleanup_run(state)
+
+    state = %{
+      state
+      | error_message: "Agent run crashed: " <> Exception.format_exit(reason),
+        last_result: []
+    }
+
+    state = reply_waiters(state, {:crashed, reason})
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp run(agent, prompts) do
+    case GenServer.call(agent, {:prompt, prompts}) do
+      :ok -> :ok
+      {:error, message} -> raise ArgumentError, message
     end
   end
 
-  defp prepare_tool_call(config, assistant_message, context, signal, call) do
-    error = fn message ->
-      %PreparedCall{
-        pc_call: call,
-        pc_tool: nil,
-        pc_error: message,
-        pc_blocked: false,
-        pc_terminate: false
-      }
-    end
-
-    cond do
-      not is_nil(call.arguments_error) ->
-        error.("Invalid tool call arguments: " <> call.arguments_error)
-
-      true ->
-        case Enum.find(context.tools, &(&1.name == call.name)) do
-          nil ->
-            error.("Tool #{inspect(call.name)} not found")
-
-          tool ->
-            case JsonSchema.validate_arguments(tool, call.arguments) do
-              {:error, message} ->
-                error.(message)
-
-              :ok ->
-                case config.before_tool_call do
-                  nil ->
-                    %PreparedCall{
-                      pc_call: call,
-                      pc_tool: tool,
-                      pc_error: nil,
-                      pc_blocked: false,
-                      pc_terminate: false
-                    }
-
-                  hook ->
-                    result =
-                      hook.(
-                        %BeforeToolCallContext{
-                          bt_assistant: assistant_message,
-                          bt_call: call,
-                          bt_args: call.arguments,
-                          bt_context: context
-                        },
-                        signal
-                      )
-
-                    if Signal.aborted?(signal) do
-                      error.("Operation aborted")
-                    else
-                      case result do
-                        %{block: true} = blocked ->
-                          %PreparedCall{
-                            pc_call: call,
-                            pc_tool: tool,
-                            pc_error:
-                              case blocked.block_reason do
-                                nil -> "Tool execution was blocked"
-                                reason -> reason
-                              end,
-                            pc_blocked: true,
-                            pc_terminate: blocked.block_terminate
-                          }
-
-                        _ ->
-                          %PreparedCall{
-                            pc_call: call,
-                            pc_tool: tool,
-                            pc_error: nil,
-                            pc_blocked: false,
-                            pc_terminate: false
-                          }
-                      end
-                    end
-                end
-            end
-        end
+  defp run_continue(agent) do
+    case GenServer.call(agent, :continue) do
+      :ok -> :ok
+      {:error, message} -> raise ArgumentError, message
     end
   end
 
-  defp apply_after_tool_call(
-         config,
-         assistant_message,
-         context,
-         signal,
-         call,
-         result,
-         is_error
-       ) do
-    case config.after_tool_call do
-      nil ->
+  defp await_run(agent) do
+    case GenServer.call(agent, :await_run, :infinity) do
+      {:ok, result} ->
         result
 
-      hook ->
-        case hook.(
-               %AfterToolCallContext{
-                 at_assistant: assistant_message,
-                 at_call: call,
-                 at_args: call.arguments,
-                 at_result: result,
-                 at_is_error: is_error,
-                 at_context: context
-               },
-               signal
-             ) do
-          nil ->
-            result
+      {:raised, error, stacktrace} ->
+        reraise error, stacktrace
 
-          update ->
-            %ToolResultUpdate{
-              u_content: update_content,
-              u_details: update_details,
-              u_structured_content: update_structured,
-              u_is_error: update_is_error,
-              u_terminate: update_terminate
-            } = update
-
-            result_parts =
-              case update_content do
-                nil -> result.result_parts
-                parts -> parts
-              end
-
-            structured_content =
-              case {update_structured, update_content} do
-                {value, _} when not is_nil(value) -> value
-                {nil, parts} when not is_nil(parts) -> nil
-                {nil, nil} -> result.structured_content
-              end
-
-            %ToolResult{
-              result_parts: result_parts,
-              result_details:
-                case update_details do
-                  nil -> result.result_details
-                  details -> details
-                end,
-              structured_content: structured_content,
-              result_is_error:
-                case update_is_error do
-                  nil -> result.result_is_error
-                  value -> value
-                end,
-              terminate:
-                case update_terminate do
-                  nil -> result.terminate
-                  value -> value
-                end
-            }
-        end
+      {:crashed, reason} ->
+        raise "Agent run crashed: " <> Exception.format_exit(reason)
     end
   end
 
-  defp blocked_reason(prepared) do
-    case {prepared.pc_error, prepared.pc_blocked} do
-      {message, _} when not is_nil(message) -> message
-      {nil, true} -> "Tool execution was blocked"
-      {nil, false} -> "Tool execution failed"
-    end
-  end
+  defp spawn_run(state, prompts) do
+    agent = self()
+    signal = Signal.create()
 
-  defp run_prepared(config, assistant_message, context, signal, emit, prepared) do
-    call = prepared.pc_call
+    max_tokens_override =
+      if state.model.max_tokens > 0, do: state.model.max_tokens, else: nil
 
-    cond do
-      not is_nil(prepared.pc_error) or prepared.pc_blocked ->
-        reason = blocked_reason(prepared)
-
-        result = %ToolResult{
-          result_parts: [{:text, %{text: reason}}],
-          result_details: nil,
-          structured_content: nil,
-          result_is_error: true,
-          terminate: prepared.pc_terminate
-        }
-
-        outcome(result, call, nil)
-
-      Signal.aborted?(signal) ->
-        outcome(Types.tool_text("Operation aborted", is_error: true), call, nil)
-
-      is_nil(prepared.pc_tool) ->
-        outcome(
-          Types.tool_text(blocked_reason(prepared), is_error: true),
-          call,
-          nil
-        )
-
-      true ->
-        tool = prepared.pc_tool
-
-        on_update = fn result ->
-          emit.(
-            {:tool_execution_update, call.call_id, call.name, call.arguments,
-             result}
-          )
-        end
-
-        started = Types.now()
-
-        executed =
-          try do
-            tool.execute.(%ToolContext{
-              tool_call_id: call.call_id,
-              args: call.arguments,
-              signal: signal,
-              on_update: on_update
-            })
-          rescue
-            error -> Types.tool_text(Exception.message(error), is_error: true)
-          end
-
-        duration = Types.now() - started
-
-        executed =
-          apply_after_tool_call(
-            config,
-            assistant_message,
-            context,
-            signal,
-            call,
-            executed,
-            executed.result_is_error
-          )
-
-        outcome(executed, call, duration)
-    end
-  end
-
-  defp outcome(result, call, duration) do
-    %ToolOutcome{
-      oc_call: call,
-      oc_result: result,
-      oc_is_error: result.result_is_error,
-      oc_duration: duration
+    stream_options = %StreamOptions{
+      api_key: api_key(state),
+      temperature: state.temperature,
+      max_tokens_override: max_tokens_override,
+      session_id: state.session_id,
+      signal: signal
     }
-  end
 
-  defp emit_execution_end(emit, outcome) do
-    call = outcome.oc_call
-
-    emit.(
-      {:tool_execution_end, call.call_id, call.name, outcome.oc_result,
-       outcome.oc_is_error, outcome.oc_duration}
-    )
-  end
-
-  defp execute_prepared(
-         config,
-         assistant_message,
-         context,
-         signal,
-         emit,
-         prepared
-       ) do
-    call = prepared.pc_call
-    emit.({:tool_execution_start, call.call_id, call.name, call.arguments})
-
-    outcome =
-      run_prepared(config, assistant_message, context, signal, emit, prepared)
-
-    emit_execution_end(emit, outcome)
-    outcome
-  end
-
-  defp execute_tool_calls(
-         config,
-         assistant_message,
-         context,
-         signal,
-         emit,
-         tool_calls
-       ) do
-    preps =
-      Enum.map(
-        tool_calls,
-        &prepare_tool_call(config, assistant_message, context, signal, &1)
-      )
-
-    force_sequential =
-      Enum.any?(preps, fn prepared ->
-        case prepared.pc_tool do
-          %Tool{execution_mode: :sequential} -> true
-          _ -> false
-        end
-      end)
-
-    cond do
-      config.tool_execution == :sequential ->
-        Enum.map(
-          preps,
-          &execute_prepared(
-            config,
-            assistant_message,
-            context,
-            signal,
-            emit,
-            &1
-          )
-        )
-
-      force_sequential ->
-        Enum.map(
-          preps,
-          &execute_prepared(
-            config,
-            assistant_message,
-            context,
-            signal,
-            emit,
-            &1
-          )
-        )
-
-      true ->
-        run_parallel(config, assistant_message, context, signal, emit, preps)
-    end
-  end
-
-  defp run_parallel(config, assistant_message, context, signal, emit, preps) do
-    parent = self()
-
-    Enum.each(preps, fn prepared ->
-      call = prepared.pc_call
-      emit.({:tool_execution_start, call.call_id, call.name, call.arguments})
-    end)
-
-    count = length(preps)
-
-    preps
-    |> Enum.with_index()
-    |> Enum.each(fn {prepared, index} ->
-      {:ok, _pid} =
-        Task.start(fn ->
-          outcome =
-            run_prepared(
-              config,
-              assistant_message,
-              context,
-              signal,
-              fn event -> send(parent, {:tool_event, event}) end,
-              prepared
-            )
-
-          send(parent, {:tool_done, index, outcome})
-        end)
-    end)
-
-    outcomes = collect_outcomes(count, emit, %{})
-
-    Enum.map(0..(count - 1), &Map.fetch!(outcomes, &1))
-  end
-
-  defp collect_outcomes(0, _emit, outcomes), do: outcomes
-
-  defp collect_outcomes(remaining, emit, outcomes) do
-    receive do
-      {:tool_event, event} ->
-        emit.(event)
-        collect_outcomes(remaining, emit, outcomes)
-
-      {:tool_done, index, outcome} ->
-        emit_execution_end(emit, outcome)
-        collect_outcomes(remaining - 1, emit, Map.put(outcomes, index, outcome))
-    end
-  end
-
-  defp fail_truncated_tool_calls(emit, tool_calls) do
-    Enum.map(tool_calls, fn call ->
-      emit.({:tool_execution_start, call.call_id, call.name, call.arguments})
-
-      result =
-        Types.tool_text(
-          "Tool call #{inspect(call.name)} was not executed: the response hit the " <>
-            "output token limit, so its arguments may be truncated. Re-issue the " <>
-            "tool call with complete arguments.",
-          is_error: true
-        )
-
-      emit.({:tool_execution_end, call.call_id, call.name, result, true, nil})
-
-      %ToolOutcome{
-        oc_call: call,
-        oc_result: result,
-        oc_is_error: true,
-        oc_duration: nil
-      }
-    end)
-  end
-
-  defp tool_result_message_of_outcome(outcome) do
-    %ToolResultMessage{
-      tool_call_id: outcome.oc_call.call_id,
-      tool_name: outcome.oc_call.name,
-      content: outcome.oc_result.result_parts,
-      details: outcome.oc_result.result_details,
-      is_error: outcome.oc_is_error,
-      timestamp: Types.now(),
-      duration_ms: outcome.oc_duration
-    }
-  end
-
-  defp make_queue(mode), do: %{items: [], mode: mode}
-
-  defp queue_peek(%{items: items, mode: :all}), do: items
-  defp queue_peek(%{items: [], mode: :one_at_a_time}), do: []
-  defp queue_peek(%{items: [first | _], mode: :one_at_a_time}), do: [first]
-
-  defp queue_drain(queue) do
-    drained = queue_peek(queue)
-    {drained, %{queue | items: Enum.drop(queue.items, length(drained))}}
-  end
-
-  defp queue_append(agent, key, message) do
-    update_state(agent, fn state ->
-      queue = Map.fetch!(state, key)
-      %{state | key => %{queue | items: queue.items ++ [message]}}
-    end)
-  end
-
-  defp queue_clear(agent, key) do
-    update_state(agent, fn state ->
-      queue = Map.fetch!(state, key)
-      %{state | key => %{queue | items: []}}
-    end)
-  end
-
-  defp set_queue_mode(agent, key, mode) do
-    update_state(agent, fn state ->
-      queue = Map.fetch!(state, key)
-      %{state | key => %{queue | mode: mode}}
-    end)
-  end
-
-  defp drain_queue(agent, key) do
-    get_and_update_state(agent, fn state ->
-      queue = Map.fetch!(state, key)
-      {drained, queue} = queue_drain(queue)
-      {drained, %{state | key => queue}}
-    end)
-  end
-
-  defp update_state_from_event(
-         agent,
-         {:message_start, %AssistantMessage{} = message}
-       ) do
-    update_state(agent, fn state -> %{state | streaming_message: message} end)
-  end
-
-  defp update_state_from_event(
-         agent,
-         {:message_update, %AssistantMessage{} = message, _event}
-       ) do
-    update_state(agent, fn state -> %{state | streaming_message: message} end)
-  end
-
-  defp update_state_from_event(
-         agent,
-         {:message_end, %AssistantMessage{} = message}
-       ) do
-    update_state(agent, fn state ->
-      error_message =
-        case message.stop_reason do
-          :aborted ->
-            case message.error_message do
-              nil -> "Operation aborted"
-              m -> m
-            end
-
-          :error ->
-            case message.error_message do
-              nil -> "Model request failed"
-              m -> m
-            end
-
-          _ ->
-            state.error_message
-        end
-
-      %{
-        state
-        | streaming_message: nil,
-          error_message: error_message,
-          messages: state.messages ++ [message]
-      }
-    end)
-  end
-
-  defp update_state_from_event(agent, {:message_end, message}) do
-    update_state(agent, fn state ->
-      %{state | messages: state.messages ++ [message]}
-    end)
-  end
-
-  defp update_state_from_event(agent, :agent_start) do
-    update_state(agent, fn state -> %{state | error_message: nil} end)
-  end
-
-  defp update_state_from_event(_agent, _event), do: :ok
-
-  defp emit(agent, event) do
-    update_state_from_event(agent, event)
-
-    agent
-    |> get_state()
-    |> Map.fetch!(:listeners)
-    |> Enum.each(fn {_id, listener} -> listener.(event) end)
-  end
-
-  defp config_of_agent(agent) do
-    state = get_state(agent)
-
-    %LoopConfig{
+    config = %Loop.Config{
       model: state.model,
       stream_fn: state.stream_fn,
-      stream_options: StreamOptions.default(),
+      stream_options: stream_options,
       convert_to_llm: state.convert_to_llm,
       transform_context: state.transform_context,
       before_tool_call: state.before_tool_call,
       after_tool_call: state.after_tool_call,
       finish_turn: state.finish_turn,
-      get_steering_messages: fn -> drain_queue(agent, :steering) end,
-      get_follow_up_messages: fn -> drain_queue(agent, :follow_up) end,
+      drain_steering: fn -> GenServer.call(agent, {:drain_queue, :steering}) end,
+      drain_follow_up: fn ->
+        GenServer.call(agent, {:drain_queue, :follow_up})
+      end,
       tool_execution: state.tool_execution,
       max_turns: state.max_turns
     }
-  end
 
-  defp run_internal(agent, prompts, continue) do
-    state = get_state(agent)
+    context = %LlmContext{messages: state.messages, tools: state.tools}
+    emit = fn event -> send(agent, {:loop_event, event}) end
 
-    if state.is_streaming do
-      raise ArgumentError, "Agent is already streaming"
-    end
+    {:ok, pid} =
+      Task.Supervisor.start_child(AgentCore.TaskSup, fn ->
+        result =
+          try do
+            {:ok, Loop.run(config, agent, context, signal, emit, prompts)}
+          rescue
+            error -> {:raised, error, __STACKTRACE__}
+          end
 
-    update_state(agent, fn state -> %{state | is_streaming: true} end)
-
-    signal = Signal.create()
-    update_state(agent, fn state -> %{state | active_signal: signal} end)
-
-    finish = fn ->
-      update_state(agent, fn state ->
-        %{
-          state
-          | is_streaming: false,
-            active_signal: nil,
-            streaming_message: nil
-        }
+        send(agent, {:run_finished, result})
       end)
-    end
 
-    state = get_state(agent)
+    ref = Process.monitor(pid)
 
-    api_key =
-      case state.get_api_key do
-        nil -> state.api_key
-        get -> get.(state.model.provider)
-      end
-
-    stream_options = %StreamOptions{
-      api_key: api_key,
-      temperature: state.temperature,
-      max_tokens_override:
-        if state.model.max_tokens > 0 do
-          state.model.max_tokens
-        else
-          nil
-        end,
-      session_id: state.session_id,
-      signal: signal
+    %{
+      state
+      | is_streaming: true,
+        active_signal: signal,
+        run_ref: ref
     }
-
-    config = %LoopConfig{
-      config_of_agent(agent)
-      | stream_options: stream_options
-    }
-
-    context = %LlmContext{
-      messages: get_state(agent).messages,
-      tools: get_state(agent).tools
-    }
-
-    try do
-      if continue do
-        run_agent_loop_continue(config, context, signal, &emit(agent, &1))
-      else
-        run_agent_loop(config, context, signal, &emit(agent, &1), prompts)
-      end
-    rescue
-      error ->
-        finish.()
-        reraise error, __STACKTRACE__
-    end
-
-    finish.()
   end
 
-  defp get_state(agent), do: Ref.get(agent.ref)
-
-  defp put_state(agent, state), do: Ref.put(agent.ref, state)
-
-  defp update_state(agent, fun) do
-    put_state(agent, fun.(get_state(agent)))
-    :ok
+  defp api_key(state) do
+    case state.get_api_key do
+      nil -> state.api_key
+      get -> get.(state.model.provider)
+    end
   end
 
-  defp get_and_update_state(agent, fun) do
-    {result, state} = fun.(get_state(agent))
-    put_state(agent, state)
-    result
+  defp apply_event(state, {:message_start, %AssistantMessage{} = message}) do
+    %{state | streaming_message: message}
+  end
+
+  defp apply_event(
+         state,
+         {:message_update, %AssistantMessage{} = message, _event}
+       ) do
+    %{state | streaming_message: message}
+  end
+
+  defp apply_event(state, {:message_end, %AssistantMessage{} = message}) do
+    error_message =
+      case message.stop_reason do
+        :aborted -> message.error_message || "Operation aborted"
+        :error -> message.error_message || "Model request failed"
+        _ -> state.error_message
+      end
+
+    %{
+      state
+      | streaming_message: nil,
+        error_message: error_message,
+        messages: state.messages ++ [message]
+    }
+  end
+
+  defp apply_event(state, {:message_end, message}) do
+    %{state | messages: state.messages ++ [message]}
+  end
+
+  defp apply_event(state, :agent_start), do: %{state | error_message: nil}
+  defp apply_event(state, _event), do: state
+
+  defp fan_out(state, event) do
+    Enum.each(state.listeners, fn {_id, listener} ->
+      deliver(listener, event)
+    end)
+
+    state
+  end
+
+  defp deliver(listener, event) when is_pid(listener),
+    do: send(listener, {:agent_event, event})
+
+  defp deliver(listener, event) when is_function(listener, 1),
+    do: listener.(event)
+
+  defp cleanup_run(state) do
+    if state.run_ref, do: Process.demonitor(state.run_ref, [:flush])
+
+    %{
+      state
+      | is_streaming: false,
+        active_signal: nil,
+        streaming_message: nil,
+        run_ref: nil
+    }
+  end
+
+  defp reply_waiters(state, reply) do
+    Enum.each(state.waiters, &GenServer.reply(&1, reply))
+    %{state | waiters: []}
+  end
+
+  defp drain_state(state, key) do
+    queue = Map.fetch!(state, key)
+    {drained, queue} = queue_drain(queue)
+    {drained, %{state | key => queue}}
+  end
+
+  defp queue_peek(%Queue{items: items, mode: :all}), do: items
+  defp queue_peek(%Queue{items: [], mode: :one_at_a_time}), do: []
+
+  defp queue_peek(%Queue{items: [first | _], mode: :one_at_a_time}),
+    do: [first]
+
+  defp queue_drain(%Queue{} = queue) do
+    drained = queue_peek(queue)
+    {drained, %{queue | items: Enum.drop(queue.items, length(drained))}}
   end
 end

@@ -1,5 +1,5 @@
 defmodule AgentTui.Text do
-  alias AgentTui.{Component, Ref, Utils}
+  alias AgentTui.{Component, Tui, Utils}
 
   defstruct text: "",
             padding_x: 1,
@@ -9,47 +9,43 @@ defmodule AgentTui.Text do
             cached_width: nil,
             cached_lines: nil
 
-  def new(opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{
+  def init(opts \\ []) do
+    %__MODULE__{
       text: Keyword.get(opts, :text_value, ""),
       padding_x: Keyword.get(opts, :padding_x, 1),
       padding_y: Keyword.get(opts, :padding_y, 1),
       bg_fn: Keyword.get(opts, :bg_fn)
-    })
+    }
   end
 
+  def new(tui, opts \\ []), do: Tui.register(tui, __MODULE__, opts)
+
   def set_text(component, new_text) do
-    Ref.update(component.ref, fn state ->
-      if state.text == new_text do
-        state
-      else
-        drop_cache(%{state | text: new_text})
-      end
-    end)
+    Component.update(component, &set_text_state(&1, new_text))
+  end
+
+  def set_text_state(state, new_text) do
+    if state.text == new_text do
+      state
+    else
+      drop_cache(%{state | text: new_text})
+    end
   end
 
   def set_custom_bg_fn(component, bg_fn) do
-    Ref.update(component.ref, fn state ->
-      drop_cache(%{state | bg_fn: bg_fn})
-    end)
+    Component.update(component, &drop_cache(%{&1 | bg_fn: bg_fn}))
   end
 
   def set_padding_x(component, n) do
-    Ref.update(component.ref, fn state ->
-      invalidate_state(%{state | padding_x: n})
-    end)
+    Component.update(component, &invalidate_state(%{&1 | padding_x: n}))
   end
 
-  def invalidate(component) do
-    Ref.update(component.ref, &invalidate_state/1)
-  end
+  def invalidate(component),
+    do: Component.update(component, &invalidate_state/1)
 
-  def render(component, width) do
-    state = Component.state(component)
-    {lines, state} = render_impl(state, width)
-    Ref.put(component.ref, state)
-    lines
-  end
+  def invalidate_state(state), do: drop_cache(state)
+
+  def render(state, width, _env), do: render_impl(state, width)
 
   def render_impl(state, width) do
     cache_hit =
@@ -130,8 +126,6 @@ defmodule AgentTui.Text do
         end
     end
   end
-
-  defp invalidate_state(state), do: drop_cache(state)
 
   defp drop_cache(state) do
     %{state | cached_text: nil, cached_width: nil, cached_lines: nil}

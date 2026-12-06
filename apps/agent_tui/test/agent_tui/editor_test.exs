@@ -1,15 +1,19 @@
 defmodule AgentTui.EditorTest do
   use ExUnit.Case, async: true
 
-  alias AgentTui.{Editor, Tui, Utils, VirtualTerminal}
+  alias AgentTui.{Component, Editor, Tui, Utils, VirtualTerminal}
 
-  defp make_test_tui, do: Tui.new(VirtualTerminal.new(80, 24))
+  defp make_tui do
+    {:ok, vt} = VirtualTerminal.start_link(80, 24)
+    {:ok, tui} = Tui.start_link(vt)
+    tui
+  end
 
   defp plain_editor_theme,
-    do: %Editor.EditorTheme{et_border_color: fn s -> s end}
+    do: %Editor.EditorTheme{border_color: fn s -> s end}
 
   defp check_chunks(name, expected, actual) do
-    assert Enum.map(actual, &{&1.tc_text, &1.tc_start_index, &1.tc_end_index}) ==
+    assert Enum.map(actual, &{&1.text, &1.start_index, &1.end_index}) ==
              expected,
            name
   end
@@ -43,53 +47,72 @@ defmodule AgentTui.EditorTest do
   end
 
   test "typing and submit" do
-    tui = make_test_tui()
+    tui = make_tui()
     e = Editor.new(tui, plain_editor_theme())
     assert Editor.get_text(e) == ""
-    Editor.handle_input(e, "abc")
+    Component.handle_input(e, "abc")
     assert Editor.get_text(e) == "abc"
-    Editor.handle_input(e, "\n")
+    Component.handle_input(e, "\n")
     assert Editor.get_text(e) == "abc\n"
-    Editor.handle_input(e, "de")
-    submitted = AgentTui.Ref.new(nil)
-    Editor.set_on_submit(e, fn text -> AgentTui.Ref.put(submitted, text) end)
-    Editor.handle_input(e, "\r")
-    assert AgentTui.Ref.get(submitted) == "abc\nde"
+    Component.handle_input(e, "de")
+    parent = self()
+    Editor.set_on_submit(e, fn text -> send(parent, {:submitted, text}) end)
+    Component.handle_input(e, "\r")
+    assert_received {:submitted, "abc\nde"}
     assert Editor.get_text(e) == ""
-    Editor.handle_input(e, "x")
-    Editor.handle_input(e, "\x7f")
+    Component.handle_input(e, "x")
+    Component.handle_input(e, "\x7f")
     assert Editor.get_text(e) == ""
-    Editor.handle_input(e, "\\")
-    Editor.handle_input(e, "\r")
+    Component.handle_input(e, "\\")
+    Component.handle_input(e, "\r")
     assert Editor.get_text(e) == "\n"
   end
 
   test "cursor" do
-    tui = make_test_tui()
+    tui = make_tui()
     e = Editor.new(tui, plain_editor_theme())
     Editor.set_text(e, "hello world")
-    Editor.handle_input(e, "\x01")
-    Editor.handle_input(e, "\e[3~")
+    Component.handle_input(e, "\x01")
+    Component.handle_input(e, "\e[3~")
     assert Editor.get_text(e) == "ello world"
-    Editor.handle_input(e, "\e[F")
-    Editor.handle_input(e, "\x7f")
+    Component.handle_input(e, "\e[F")
+    Component.handle_input(e, "\x7f")
     assert Editor.get_text(e) == "ello worl"
-    Editor.handle_input(e, "\n")
-    Editor.handle_input(e, "z")
-    Editor.handle_input(e, "\e[A")
-    Editor.handle_input(e, "\e[B")
-    Editor.handle_input(e, "Z")
+    Component.handle_input(e, "\n")
+    Component.handle_input(e, "z")
+    Component.handle_input(e, "\e[A")
+    Component.handle_input(e, "\e[B")
+    Component.handle_input(e, "Z")
     assert Editor.get_text(e) == "ello worl\nzZ"
-    Editor.handle_input(e, "\e[H")
-    Editor.handle_input(e, "\x7f")
+    Component.handle_input(e, "\e[H")
+    Component.handle_input(e, "\x7f")
     assert Editor.get_text(e) == "ello worlzZ"
   end
 
-  test "render" do
-    tui = make_test_tui()
+  test "delete word forward mid-line" do
+    tui = make_tui()
     e = Editor.new(tui, plain_editor_theme())
     Editor.set_text(e, "hello world")
-    lines = Editor.render(e, 10)
+    Component.handle_input(e, "\x01")
+    Component.handle_input(e, "\ed")
+    assert Editor.get_text(e) == " world"
+    Editor.set_text(e, "hello world")
+    Component.handle_input(e, "\e[1;5D")
+    Component.handle_input(e, "\e[D")
+    Component.handle_input(e, "\ed")
+    assert Editor.get_text(e) == "hello"
+    Editor.set_text(e, "foo bar baz")
+    Component.handle_input(e, "\e[1;5D")
+    Component.handle_input(e, "\e[1;5D")
+    Component.handle_input(e, "\ed")
+    assert Editor.get_text(e) == "foo  baz"
+  end
+
+  test "render" do
+    tui = make_tui()
+    e = Editor.new(tui, plain_editor_theme())
+    Editor.set_text(e, "hello world")
+    lines = Component.render(e, 10)
     assert length(lines) == 4
     assert Enum.at(lines, 0) == String.duplicate("─", 10)
     assert Enum.at(lines, 3) == String.duplicate("─", 10)
@@ -98,11 +121,11 @@ defmodule AgentTui.EditorTest do
     assert String.contains?(Enum.at(lines, 2), "\e_pi:fc\a")
     refute String.contains?(Enum.at(lines, 1), "\e_pi:fc\a")
     fresh = Editor.new(tui, plain_editor_theme())
-    assert length(Editor.render(fresh, 10)) == 3
+    assert length(Component.render(fresh, 10)) == 3
   end
 
   test "placeholder" do
-    tui = make_test_tui()
+    tui = make_tui()
 
     e =
       Editor.new(tui, plain_editor_theme(),
@@ -110,7 +133,7 @@ defmodule AgentTui.EditorTest do
         placeholder: "Type here..."
       )
 
-    lines = Editor.render(e, 20)
+    lines = Component.render(e, 20)
     assert length(lines) == 1
 
     assert String.contains?(
@@ -118,8 +141,8 @@ defmodule AgentTui.EditorTest do
              "Type here..."
            )
 
-    Editor.handle_input(e, "h")
-    lines = Editor.render(e, 20)
+    Component.handle_input(e, "h")
+    lines = Component.render(e, 20)
 
     refute String.contains?(
              Utils.strip_terminal_sequences(Enum.at(lines, 0)),

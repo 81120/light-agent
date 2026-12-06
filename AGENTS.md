@@ -9,8 +9,10 @@ app — a smart personal agent. Follow these rules in every change.
 Five Mix apps in this umbrella project, one directory each under `apps/`:
 
 ```
-agent_core/   fundamental agent building: AgentCore.Types, AgentCore.Agent
-              (loop + state), AgentCore.Schema, AgentCore.JsonSchema,
+agent_core/   fundamental agent building: AgentCore.Message (transcript
+              structs), AgentCore.Agent (GenServer + async loop),
+              AgentCore.Loop, AgentCore.Model, AgentCore.Tool,
+              AgentCore.Schema, AgentCore.JsonSchema, AgentCore.Signal,
               AgentCore.BuiltinTools (aggregating the one module per tool
               in builtin_tools/)
 agent_llm/    connects LLMs to the agent: AgentLlm.OpenAI (stream_fn
@@ -32,12 +34,13 @@ qwen/         local Qwen3 embedding + reranking: Qwen.Hub (Hugging Face
 ```
 
 - Module namespaces are `AgentCore.*`, `AgentLlm.*`, `AgentTui.*`,
-  `Baymax.*`, `Qwen.*`; alias them (`alias AgentCore.{Types, Agent}`) at
+  `Baymax.*`, `Qwen.*`; alias them (`alias AgentCore.{Message, Agent}`) at
   the top of the using module.
-- `agent_core` and `agent_tui` own supervised `Store` GenServers (named
-  ETS tables `:agent_core_state` / `:agent_tui_state`) started by their
-  `Application` modules; `AgentCore.Ref` / `AgentTui.Ref` replicate
-  OCaml `'a ref` on top of those tables.
+- `agent_core`'s `Application` starts only `AgentCore.TaskSup`
+  (supervising prompt runs and parallel tool tasks). There is no shared
+  ETS state anywhere in the project: `AgentCore.Agent` is a GenServer
+  owning its own state, and all TUI widget state lives inside the TUI
+  GenServer.
 
 ## Commands
 
@@ -74,15 +77,16 @@ max length of each line is 80. Never hand-format; run `mix format`.
   clause obsolete, delete it in the same change. Exception:
   `agent_tui`'s ported public API surface (modules, functions, and
   setters kept for upstream pi-agent-core parity, e.g.
-  `AgentTui.Style` or test-only components) is deliberate, not dead
+  `AgentTui.Theme` or test-only components) is deliberate, not dead
   code.
 - Use `@spec` on public functions when it aids readability; put shared
   shapes in structs (`defstruct` with `@enforce_keys` for required
   fields), not bare maps.
 - OCaml variants are tagged tuples (`{:text_delta, idx, delta, partial}`)
-  and structs (`%AgentCore.ToolCall{}`); keep field names identical to
-  the OCaml ones (`tool_call_id`, `duration_ms`, ...) — including the
-  historical quirk that `duration_ms` holds seconds (float).
+  and structs (`%AgentCore.Message.ToolCall{}`); keep field names
+  identical to the OCaml ones (`tool_call_id`, `duration_ms`, ...) —
+  except that `duration_ms` holds real milliseconds (integer), fixing
+  the OCaml originals' quirk of storing seconds there.
 - Use the latest language features to simplify the code: target the
   installed Elixir/OTP (`~> 1.15` is the floor, but prefer what the
   toolchain supports — e.g. `dot`-format structs, `is_struct/2`,
@@ -106,16 +110,18 @@ max length of each line is 80. Never hand-format; run `mix format`.
 - All I/O uses plain Elixir (`File.read!`, `File.write!`, `File.ls/1`)
   and `System.cmd/3` (see `AgentCore.BuiltinTools`); HTTP uses `req`
   with `into:`-fun streaming in `AgentLlm.OpenAI`.
-- The agent loop (`AgentCore.Agent.prompt`) is synchronous inside the
-  caller's process; fork processes only for parallel tool calls
+- The agent loop runs in a process spawned (under `AgentCore.TaskSup`)
+  by `AgentCore.Agent.prompt`/`continue`; the `*_sync` variants block
+  until the run finishes. Fork processes only for parallel tool calls
   (`Task.Supervisor` / `Task.start`). Event ordering matters:
   `tool_execution_start` follows assistant source order, events from
   running tools follow completion order, while persisted tool results
   keep assistant source order.
 - Abort is cooperative (`AgentCore.Signal` on `:atomics`, checked by
   providers/tools), not process kill.
-- The TUI loop runs in its own linked process owning the render state;
-  `request_render` may be called from any process (ETS flag).
+- The TUI runs in its own linked GenServer owning all widget state;
+  `request_render` sends a message to it and may be called from any
+  process.
 - Blocking sleep: `Process.sleep`; timers via `Process.send_after`.
 
 ## Architecture boundaries (keep them)
@@ -125,33 +131,39 @@ max length of each line is 80. Never hand-format; run `mix format`.
                 ──convert_to_llm─────▶ LLM messages ──stream_fn──▶ provider
 ```
 
-- `AgentCore.Types` message structs are the transcript type; custom app
-  messages go through the `%AgentCore.CustomMessage{kind, payload,
-  timestamp}` escape hatch.
+- `AgentCore.Message` structs are the transcript type; custom app
+  messages go through the `%AgentCore.Message.CustomMessage{kind,
+  payload, timestamp}` escape hatch.
 - `stream_fn` is the only provider-facing interface; adding a provider
   means writing one (see `AgentLlm.OpenAI`, and the `Scripted` provider
   in the agent tests for the minimal example).
-- The loop (`AgentCore.Agent` `run_agent_loop*`) owns turn scheduling
+- The loop (`AgentCore.Loop`) owns turn scheduling
   and tool execution; the agent owns mutable state, listeners, and the
   steering/follow-up queues. Don't leak loop internals into UI code;
   UIs subscribe and render agent events.
-- Tools are `AgentCore.Types.Tool` values: JSON Schema
+- Tools are `AgentCore.Tool` values: JSON Schema
   (`AgentCore.Schema`) + an `execute` function. Argument validation
   (`AgentCore.JsonSchema`) runs before `execute`.
 
 ## TUI rules (`agent_tui/`, the `baymax` app)
 
-- Components are modules dispatched through `%AgentTui.Component{ref,
-  module}` handles (state lives in ETS); they implement
-- `render(width) :: [String.t()]`. `render` may return a cached list —
-  callers treat it as read-only; drop caches on invalidate.
+- Components are modules registered with `AgentTui.Tui.register(tui,
+  module, opts)`, which returns a `%AgentTui.Component{id, module, tui}`
+  handle; all component state lives in the TUI GenServer. They implement
+  `init(opts)`, `render(state, width, env)`, and
+  `handle_input(state, data, env)`. Mutate state with
+  `Component.update/2` (a cast into the TUI journal) and follow with
+  `Tui.request_render/1`; read it from outside with `Component.state/1`
+  (raises if called from the TUI process) or from `Env.component_state/2`
+  during render.
 - Rendering model: components return styled strings and never position
   the cursor; the cursor line carries the cursor marker and
   `AgentTui.Tui` resolves it.
 - Layout is the explicit tree in `AgentTui.Layout`: leaf / vstack /
   hstack / scroll with layout opts (`basis` / `grow` / `shrink` /
   `visible` as closures). Visibility is decided per frame by closures
-  over ref state — never rebuild the tree per update.
+  reading registered component state — never rebuild the tree per
+  update.
 - Sizing: components only know height. In hstack, children get width
   via `basis` (fixed) or `grow`/`shrink` weights; there is no intrinsic
   width.
@@ -201,9 +213,10 @@ max length of each line is 80. Never hand-format; run `mix format`.
 ## Testing
 
 - ExUnit suites live in `apps/agent_core/test`,
-  `apps/agent_tui/test`, `apps/baymax/test`, and `apps/qwen/test`
-  (hub, safetensors, tokenizer + 45-case reference suite, transformer,
-  model). 148 tests total, all ported from the OCaml suites.
+  `apps/agent_tui/test`, `apps/agent_llm/test`, `apps/baymax/test`,
+  and `apps/qwen/test` (hub, safetensors, tokenizer + 45-case
+  reference suite, transformer, model). 146 tests total, all ported
+  from the OCaml suites.
 - Agent tests use the `Scripted` provider (deterministic `stream_fn`) —
   never hit the network in tests.
 - TUI tests use `AgentTui.VirtualTerminal` / component `render`

@@ -1,35 +1,17 @@
 defmodule Baymax.TranscriptTest do
   use ExUnit.Case, async: true
 
-  alias AgentCore.Types
-  alias AgentCore.Types.AssistantMessage
-  alias AgentTui.{Component, ScrollView, Tui, Utils, VirtualTerminal}
+  alias AgentCore.Message
+  alias AgentTui.{Box, Component, ScrollView, Tui, Utils, VirtualTerminal}
   alias Baymax.Transcript
 
   defp make_tui do
-    Tui.new(VirtualTerminal.new(80, 24))
+    {:ok, vt} = VirtualTerminal.start_link(80, 24)
+    {:ok, tui} = Tui.start_link(vt)
+    tui
   end
 
-  defp message do
-    %AssistantMessage{
-      content: [],
-      api: "unknown",
-      provider: "unknown",
-      model: "unknown",
-      usage: %Types.Usage{
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        reasoning_tokens: nil,
-        total_tokens: 0,
-        cost_usd: 0.0
-      },
-      stop_reason: :stop,
-      error_message: nil,
-      timestamp: 0.0
-    }
-  end
+  defp message, do: Message.assistant_text("", timestamp: 0.0)
 
   defp plain(children, index) do
     children
@@ -40,18 +22,26 @@ defmodule Baymax.TranscriptTest do
 
   test "thought row has margin to block" do
     tui = make_tui()
-    scroll = ScrollView.new()
+    scroll = ScrollView.new(tui)
     t = Transcript.new(tui, scroll)
     msg = message()
 
-    fire = fn event -> Transcript.handle_event(t, event) end
+    t =
+      t
+      |> Transcript.handle_event(
+        {:message_update, msg, {:thinking_start, 0, false}}
+      )
+      |> Transcript.handle_event(
+        {:message_update, msg, {:thinking_delta, 0, "hmm", false}}
+      )
+      |> Transcript.handle_event(
+        {:message_update, msg, {:thinking_end, 0, "hmm", false}}
+      )
+      |> Transcript.handle_event(
+        {:message_update, msg, {:text_delta, 0, "hello", false}}
+      )
 
-    fire.({:message_update, msg, {:thinking_start, 0, false}})
-    fire.({:message_update, msg, {:thinking_delta, 0, "hmm", false}})
-    fire.({:message_update, msg, {:thinking_end, 0, "hmm", false}})
-    fire.({:message_update, msg, {:text_delta, 0, "hello", false}})
-
-    children = t |> Transcript.container() |> Component.children()
+    children = t |> Transcript.container() |> Box.children()
 
     assert length(children) == 6
 
@@ -69,12 +59,12 @@ defmodule Baymax.TranscriptTest do
 
   test "add aborted panel" do
     tui = make_tui()
-    scroll = ScrollView.new()
+    scroll = ScrollView.new(tui)
     t = Transcript.new(tui, scroll)
 
-    Transcript.add_aborted(t)
+    t = Transcript.add_aborted(t)
 
-    children = t |> Transcript.container() |> Component.children()
+    children = t |> Transcript.container() |> Box.children()
 
     assert length(children) == 3
 

@@ -1,14 +1,13 @@
 defmodule Baymax.Transcript do
   @moduledoc false
 
-  alias AgentCore.Types
-  alias AgentCore.Types.AssistantMessage
+  alias AgentCore.Message
+  alias AgentCore.Message.AssistantMessage
 
   alias AgentTui.{
-    Component,
+    Box,
     Markdown,
     MessagePanel,
-    Ref,
     ScrollView,
     Spacer,
     Text,
@@ -18,140 +17,129 @@ defmodule Baymax.Transcript do
 
   alias Baymax.Fmt
 
-  defstruct container: nil,
-            scroll_state: nil,
-            tui: nil,
-            current: nil,
-            thought_buf: nil,
-            thought_line: nil,
-            thought_body: nil,
-            thought_start: 0.0,
-            tool_components: %{}
+  defstruct [
+    :container,
+    :scroll_state,
+    :tui,
+    :current,
+    :thought_buf,
+    :thought_line,
+    :thought_body,
+    thought_start: 0.0,
+    tool_components: %{}
+  ]
 
-  def new(tui, scroll_state) do
-    t =
-      Ref.new(%__MODULE__{
-        container: Component.container_new(),
-        scroll_state: scroll_state,
-        tui: tui
-      })
+  def new(tui, scroll_state, bg_fn \\ nil) do
+    container = Box.new(tui, padding_x: 2, padding_y: 1, bg_fn: bg_fn)
+
+    t = %__MODULE__{
+      container: container,
+      scroll_state: scroll_state,
+      tui: tui
+    }
 
     add_welcome(t)
     t
   end
 
-  def container(t), do: Ref.get(t).container
-
-  def add_markdown(t, text) do
-    md = Markdown.new()
-    Markdown.set_text(md, text)
-    Component.add_child(Ref.get(t).container, md)
-  end
+  def container(t), do: t.container
 
   def scroll_to_end(t) do
-    s = Ref.get(t)
-    ScrollView.scroll_to_end(s.scroll_state)
-    Tui.request_render(s.tui)
+    ScrollView.scroll_to_end(t.scroll_state)
+    Tui.request_render(t.tui)
   end
 
   def show_help(t) do
-    Component.add_child(Ref.get(t).container, Spacer.new(lines: 1))
+    Box.add_child(t.container, Spacer.new(t.tui, lines: 1))
     add_markdown(t, help_text())
     scroll_to_end(t)
+    t
   end
 
   def reset(t) do
-    Component.clear(Ref.get(t).container)
-    reset_streaming(t)
+    Box.clear(t.container)
+    t = reset_streaming(t)
     add_welcome(t)
     scroll_to_end(t)
+    t
   end
 
   def add_user_message(t, prompt) do
     line =
-      Text.new(
+      Text.new(t.tui,
         text_value: Fmt.blue("› ") <> prompt,
         padding_x: 0,
         padding_y: 0
       )
 
     panel =
-      MessagePanel.new(
+      MessagePanel.new(t.tui,
         child: line,
         rail_color: Theme.blue_color(),
         gap_style: Theme.panel_alt_style()
       )
 
-    Component.add_child(Ref.get(t).container, panel)
+    Box.add_child(t.container, panel)
     scroll_to_end(t)
+    t
   end
 
   def add_error(t, message) do
-    line = Text.new(text_value: message, padding_x: 0, padding_y: 0)
+    line = Text.new(t.tui, text_value: message, padding_x: 0, padding_y: 0)
 
     panel =
-      MessagePanel.new(
+      MessagePanel.new(t.tui,
         child: line,
         rail_color: Theme.red_color(),
         gap_style: Theme.panel_alt_style()
       )
 
-    Component.add_child(Ref.get(t).container, panel)
+    Box.add_child(t.container, panel)
+    t
   end
 
   def add_aborted(t), do: add_error(t, Fmt.red("⚠ aborted"))
 
   def reset_streaming(t) do
-    Ref.update(t, fn s ->
-      %{
-        s
-        | current: nil,
-          thought_buf: nil,
-          thought_line: nil,
-          thought_body: nil
-      }
-    end)
+    %{t | current: nil, thought_buf: nil, thought_line: nil, thought_body: nil}
   end
 
   def handle_event(
         t,
         {:message_update, _message, {:text_delta, _index, delta, _partial}}
       ) do
-    {buf, md} = ensure_text_component(t)
+    {t, buf, md} = ensure_text_component(t)
     buf = buf <> delta
-    Ref.update(t, fn s -> %{s | current: %{buf: buf, md: md}} end)
     Markdown.set_text(md, buf)
-    Tui.request_render(Ref.get(t).tui)
+    Tui.request_render(t.tui)
+    %{t | current: %{buf: buf, md: md}}
   end
 
   def handle_event(
         t,
         {:message_update, _message, {:thinking_start, _index, _partial}}
       ) do
-    case Ref.get(t) do
+    case t do
       %__MODULE__{thought_line: nil} ->
-        line = Text.new(padding_x: 0, padding_y: 0)
+        line = Text.new(t.tui, padding_x: 0, padding_y: 0)
         Text.set_text(line, Fmt.yellow("✻") <> Fmt.dim(" Thinking…"))
-        body = Text.new(padding_x: 0, padding_y: 0)
+        body = Text.new(t.tui, padding_x: 0, padding_y: 0)
 
-        Ref.update(t, fn s ->
-          %{
-            s
-            | thought_buf: "",
-              thought_line: line,
-              thought_body: body,
-              thought_start: Types.now()
-          }
-        end)
+        Box.add_child(t.container, line)
+        Box.add_child(t.container, body)
+        Box.add_child(t.container, Spacer.new(t.tui, lines: 1))
+        Tui.request_render(t.tui)
 
-        s = Ref.get(t)
-        Component.add_child(s.container, line)
-        Component.add_child(s.container, body)
-        Component.add_child(s.container, Spacer.new(lines: 1))
-        Tui.request_render(s.tui)
+        %{
+          t
+          | thought_buf: "",
+            thought_line: line,
+            thought_body: body,
+            thought_start: Message.now()
+        }
 
       %__MODULE__{} ->
-        :ok
+        t
     end
   end
 
@@ -159,18 +147,18 @@ defmodule Baymax.Transcript do
         t,
         {:message_update, _message, {:thinking_delta, _index, delta, _partial}}
       ) do
-    case Ref.get(t) do
+    case t do
       %__MODULE__{thought_buf: nil} ->
-        :ok
+        t
 
       %__MODULE__{thought_body: nil} ->
-        :ok
+        t
 
-      %__MODULE__{} = s ->
-        buf = s.thought_buf <> delta
-        Ref.update(t, fn st -> %{st | thought_buf: buf} end)
-        Text.set_text(s.thought_body, Fmt.dim(buf))
-        Tui.request_render(Ref.get(t).tui)
+      %__MODULE__{} = t ->
+        buf = t.thought_buf <> delta
+        Text.set_text(t.thought_body, Fmt.dim(buf))
+        Tui.request_render(t.tui)
+        %{t | thought_buf: buf}
     end
   end
 
@@ -178,39 +166,34 @@ defmodule Baymax.Transcript do
         t,
         {:message_update, _message, {:thinking_end, _index, _content, _partial}}
       ) do
-    case Ref.get(t) do
+    case t do
       %__MODULE__{thought_line: nil} ->
-        :ok
+        t
 
-      %__MODULE__{} = s ->
-        duration = Types.now() - s.thought_start
+      %__MODULE{} = t ->
+        duration = Message.now() - t.thought_start
 
         Text.set_text(
-          s.thought_line,
+          t.thought_line,
           Fmt.yellow("✻") <>
             Fmt.dim(" Thought (" <> Fmt.format_short_duration(duration) <> ")")
         )
 
-        Ref.update(t, fn st ->
-          %{st | thought_buf: nil, thought_line: nil, thought_body: nil}
-        end)
-
-        Tui.request_render(Ref.get(t).tui)
+        Tui.request_render(t.tui)
+        reset_streaming(t)
     end
   end
 
   def handle_event(t, {:tool_execution_start, tool_call_id, tool_name, _args}) do
-    Ref.update(t, fn s -> %{s | current: nil} end)
+    t = %{t | current: nil}
 
-    line = Text.new(padding_x: 0, padding_y: 0)
+    line = Text.new(t.tui, padding_x: 0, padding_y: 0)
     Text.set_text(line, Fmt.accent("⏺ " <> tool_name) <> Fmt.dim(" running…"))
 
-    Ref.update(t, fn s ->
-      %{s | tool_components: Map.put(s.tool_components, tool_call_id, line)}
-    end)
+    Box.add_child(t.container, line)
+    Tui.request_render(t.tui)
 
-    Component.add_child(Ref.get(t).container, line)
-    Tui.request_render(Ref.get(t).tui)
+    %{t | tool_components: Map.put(t.tool_components, tool_call_id, line)}
   end
 
   def handle_event(
@@ -218,17 +201,13 @@ defmodule Baymax.Transcript do
         {:tool_execution_end, tool_call_id, tool_name, _result, is_error,
          duration_ms}
       ) do
-    case Map.get(Ref.get(t).tool_components, tool_call_id) do
+    case Map.get(t.tool_components, tool_call_id) do
       nil ->
-        :ok
+        t
 
       line ->
         ms_text =
-          if duration_ms do
-            " (#{:erlang.float_to_binary(duration_ms, decimals: 0)}ms)"
-          else
-            ""
-          end
+          if is_integer(duration_ms), do: " (#{duration_ms}ms)", else: ""
 
         marker =
           if is_error,
@@ -236,12 +215,9 @@ defmodule Baymax.Transcript do
             else: Fmt.green("✓ " <> tool_name)
 
         Text.set_text(line, marker <> Fmt.dim(ms_text))
+        Tui.request_render(t.tui)
 
-        Ref.update(t, fn s ->
-          %{s | tool_components: Map.delete(s.tool_components, tool_call_id)}
-        end)
-
-        Tui.request_render(Ref.get(t).tui)
+        %{t | tool_components: Map.delete(t.tool_components, tool_call_id)}
     end
   end
 
@@ -251,48 +227,53 @@ defmodule Baymax.Transcript do
         label = if message.stop_reason == :aborted, do: "aborted", else: "error"
         text = "⚠ " <> (message.error_message || label)
 
-        case Ref.get(t).current do
-          %{md: md} ->
-            Markdown.set_text(md, Fmt.red(text))
+        t =
+          case t.current do
+            %{md: md} ->
+              Markdown.set_text(md, Fmt.red(text))
+              t
 
-          nil ->
-            add_error(t, Fmt.red(text))
-        end
+            nil ->
+              add_error(t, Fmt.red(text))
+          end
 
-        reset_streaming(t)
-        Tui.request_render(Ref.get(t).tui)
+        t = reset_streaming(t)
+        Tui.request_render(t.tui)
+        t
 
       _other ->
         reset_streaming(t)
     end
   end
 
-  def handle_event(_t, _event), do: :ok
+  def handle_event(t, _event), do: t
 
   defp add_welcome(t) do
     add_markdown(t, welcome_text())
-    Component.add_child(Ref.get(t).container, Spacer.new(lines: 1))
+    Box.add_child(t.container, Spacer.new(t.tui, lines: 1))
   end
 
-  defp ensure_text_component(t) do
-    case Ref.get(t).current do
-      %{buf: buf, md: md} ->
-        {buf, md}
+  defp add_markdown(t, text) do
+    md = Markdown.new(t.tui, text_value: text)
+    Box.add_child(t.container, md)
+  end
 
-      nil ->
-        md = Markdown.new()
+  defp ensure_text_component(%__MODULE__{current: %{buf: buf, md: md}} = t) do
+    {t, buf, md}
+  end
 
-        panel =
-          MessagePanel.new(
-            child: md,
-            rail_color: Theme.accent_color(),
-            gap_style: Theme.panel_alt_style()
-          )
+  defp ensure_text_component(%__MODULE__{} = t) do
+    md = Markdown.new(t.tui)
 
-        Component.add_child(Ref.get(t).container, panel)
-        Ref.update(t, fn s -> %{s | current: %{buf: "", md: md}} end)
-        {"", md}
-    end
+    panel =
+      MessagePanel.new(t.tui,
+        child: md,
+        rail_color: Theme.accent_color(),
+        gap_style: Theme.panel_alt_style()
+      )
+
+    Box.add_child(t.container, panel)
+    {%{t | current: %{buf: "", md: md}}, "", md}
   end
 
   defp welcome_text do

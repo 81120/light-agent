@@ -1,7 +1,8 @@
 defmodule AgentTui.Utils do
   alias AgentTui.Width
 
-  @table :agent_tui_state
+  @width_cache_key :agent_tui_width_cache
+  @width_cache_limit 512
 
   def ansi_code_length(s, pos) do
     n = byte_size(s)
@@ -309,27 +310,25 @@ defmodule AgentTui.Utils do
   end
 
   defp width_cache_get(str) do
-    case :ets.lookup(@table, :width_cache) do
-      [{:width_cache, cache}] -> Map.get(cache, str)
-      [] -> nil
+    case :erlang.get(@width_cache_key) do
+      :undefined -> nil
+      {cache, _count} -> Map.get(cache, str)
     end
   end
 
   defp width_cache_put(str, width) do
-    cache =
-      case :ets.lookup(@table, :width_cache) do
-        [{:width_cache, cache}] -> cache
-        [] -> %{}
+    {cache, count} =
+      case :erlang.get(@width_cache_key) do
+        :undefined -> {%{}, 0}
+        {cache, count} -> {cache, count}
       end
 
     cache =
-      if map_size(cache) >= 512 do
-        %{str => width}
-      else
-        Map.put(cache, str, width)
-      end
+      if count >= @width_cache_limit,
+        do: %{str => width},
+        else: Map.put(cache, str, width)
 
-    :ets.insert(@table, {:width_cache, cache})
+    :erlang.put(@width_cache_key, {cache, count + 1})
     :ok
   end
 

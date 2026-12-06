@@ -1,24 +1,26 @@
 defmodule AgentTui.Tui do
   @moduledoc false
 
-  alias AgentTui.{Component, Keys, Ref, Terminal, Utils}
+  use GenServer
+
+  alias AgentTui.{Component, Env, Keys, Terminal, Utils}
 
   defmodule State do
-    defstruct terminal: nil,
+    defstruct module: AgentTui.Tui,
+              terminal: nil,
               stopped: true,
-              fiber_switch: false,
               show_hardware_cursor: false,
               clear_on_shrink: false,
               full_redraw_count: 0,
-              render_requested: false,
+              render_scheduled: false,
               last_render_ns: 0,
               focused: nil,
               input_listeners: [],
               on_debug: nil,
-              loop_pid: nil,
-              render_lock: nil,
+              components: %{},
+              next_id: 1,
+              intervals: %{},
               children: [],
-              child_lines: nil,
               previous_lines: [],
               previous_width: 0,
               previous_height: 0,
@@ -237,16 +239,32 @@ defmodule AgentTui.Tui do
 
   def min_render_interval_ms, do: 16
 
-  def new(terminal, opts \\ []) do
-    Component.new(__MODULE__, %State{
-      terminal: terminal,
-      show_hardware_cursor: Keyword.get(opts, :show_hardware_cursor, false),
-      render_lock: :atomics.new(1, []),
-      last_render_ns: System.monotonic_time()
-    })
+  def start_link(terminal, opts \\ []) do
+    GenServer.start_link(__MODULE__, {terminal, opts})
   end
 
-  def state(tui), do: Component.state(tui)
+  @impl true
+  def init({terminal, opts}) do
+    {:ok,
+     %State{
+       module: Keyword.get(opts, :module, __MODULE__),
+       terminal: terminal,
+       show_hardware_cursor: Keyword.get(opts, :show_hardware_cursor, false),
+       last_render_ns: System.monotonic_time()
+     }}
+  end
+
+  def register(tui, module, opts \\ []) do
+    GenServer.call(tui, {:register_component, module, module.init(opts)})
+  end
+
+  def render_component(tui, %Component{} = component, width),
+    do: GenServer.call(tui, {:render_component, component, width})
+
+  def handle_input(tui, %Component{} = component, data),
+    do: GenServer.call(tui, {:component_input, component, data})
+
+  def state(tui), do: GenServer.call(tui, :tui_state)
 
   def terminal(tui), do: state(tui).terminal
 
@@ -256,72 +274,30 @@ defmodule AgentTui.Tui do
 
   def get_show_hardware_cursor(tui), do: state(tui).show_hardware_cursor
 
-  def set_show_hardware_cursor(tui, enabled) do
-    s = state(tui)
-
-    if s.show_hardware_cursor != enabled do
-      Ref.update(tui.ref, fn st -> %{st | show_hardware_cursor: enabled} end)
-
-      if not enabled, do: Terminal.hide_cursor(s.terminal)
-      request_render(tui)
-    end
-
-    :ok
-  end
+  def set_show_hardware_cursor(tui, enabled),
+    do: GenServer.call(tui, {:set_show_hardware_cursor, enabled})
 
   def get_clear_on_shrink(tui), do: state(tui).clear_on_shrink
 
-  def set_clear_on_shrink(tui, enabled) do
-    Ref.update(tui.ref, fn s -> %{s | clear_on_shrink: enabled} end)
-  end
+  def set_clear_on_shrink(tui, enabled),
+    do: GenServer.call(tui, {:set_clear_on_shrink, enabled})
 
   def get_focused_component(tui), do: state(tui).focused
 
-  def set_focus(tui, component_or_nil) do
-    s = state(tui)
-    if s.focused, do: Component.set_focused(s.focused, false)
-    Ref.update(tui.ref, fn st -> %{st | focused: component_or_nil} end)
+  def set_focus(tui, component_or_nil),
+    do: GenServer.call(tui, {:set_focus, component_or_nil})
 
-    if component_or_nil, do: Component.set_focused(component_or_nil, true)
-    :ok
-  end
+  def set_on_debug(tui, f), do: GenServer.call(tui, {:set_on_debug, f})
 
-  def set_on_debug(tui, f) do
-    Ref.update(tui.ref, fn s -> %{s | on_debug: f} end)
-  end
+  def fork_fiber(tui, fun), do: GenServer.cast(tui, {:fork_fiber, fun})
 
-  def fork_fiber(tui, fun) do
-    if state(tui).fiber_switch do
-      Task.start(fun)
-    end
+  def add_input_listener(tui, listener),
+    do: GenServer.call(tui, {:add_input_listener, listener})
 
-    :ok
-  end
+  def before_terminal_start(s), do: s
+  def after_terminal_start(s), do: s
 
-  def add_input_listener(tui, listener) do
-    id = make_ref()
-
-    Ref.update(tui.ref, fn s ->
-      %{s | input_listeners: [{id, listener} | s.input_listeners]}
-    end)
-
-    fn ->
-      Ref.update(tui.ref, fn s ->
-        %{
-          s
-          | input_listeners:
-              Enum.reject(s.input_listeners, fn {i, _} -> i == id end)
-        }
-      end)
-    end
-  end
-
-  def before_terminal_start(_tui), do: :ok
-  def after_terminal_start(_tui), do: :ok
-
-  def before_terminal_stop(tui) do
-    s = state(tui)
-
+  def before_terminal_stop(s) do
     if s.previous_lines != [] do
       term = s.terminal
       Terminal.write(term, " ")
@@ -337,248 +313,492 @@ defmodule AgentTui.Tui do
       Terminal.write(term, "\r\n")
     end
 
-    :ok
+    s
   end
 
-  def after_terminal_stop(_tui), do: :ok
+  def after_terminal_stop(s), do: s
 
-  def start(tui) do
-    mod = tui.module
-    s0 = state(tui)
+  def start(tui), do: GenServer.call(tui, :tui_start)
 
-    Ref.put(tui.ref, %{
-      s0
-      | stopped: false,
-        fiber_switch: true,
-        render_requested: false
-    })
+  def stop(tui), do: GenServer.call(tui, :tui_stop)
 
-    mod.before_terminal_start(tui)
-    term = s0.terminal
-    pid = spawn_link(fn -> render_loop(tui) end)
-    Ref.update(tui.ref, fn s -> %{s | loop_pid: pid} end)
+  def request_render(tui), do: send(tui, :request_render)
 
-    on_input =
-      if term.mod == AgentTui.Terminal do
-        fn data -> send(pid, {:tui_input, data}) end
+  def render_now(tui), do: GenServer.call(tui, :render_now)
+
+  def reset_render_state(tui), do: GenServer.call(tui, :reset_render_state)
+
+  def invalidate(tui), do: send(tui, :invalidate)
+
+  def make_env(s) do
+    Env.make(
+      Terminal.rows(s.terminal),
+      Terminal.columns(s.terminal),
+      s.components
+    )
+  end
+
+  def flush_render_updates(s) do
+    %{s | components: Map.merge(s.components, Env.take_updates())}
+  end
+
+  @impl true
+  def handle_call({:register_component, module, component_state}, _from, s) do
+    id = s.next_id
+    component = %Component{id: id, module: module, tui: self()}
+
+    {:reply, component,
+     %{
+       s
+       | components: Map.put(s.components, id, {module, component_state}),
+         next_id: id + 1
+     }}
+  end
+
+  def handle_call({:component_state, id}, _from, s) do
+    case Map.fetch(s.components, id) do
+      {:ok, {_module, component_state}} -> {:reply, component_state, s}
+      :error -> {:reply, nil, s}
+    end
+  end
+
+  def handle_call({:render_component, component, width}, _from, s) do
+    env = make_env(s)
+    Env.clear_updates()
+    lines = Env.render_component(env, component, width)
+    {:reply, lines, flush_render_updates(s)}
+  end
+
+  def handle_call({:component_input, component, data}, _from, s) do
+    case Map.fetch(s.components, component.id) do
+      {:ok, {module, component_state}} ->
+        if function_exported?(module, :handle_input, 3) do
+          env = make_env(s)
+          Env.clear_updates()
+          component_state = module.handle_input(component_state, data, env)
+
+          components =
+            s.components
+            |> Map.merge(Env.take_updates())
+            |> Map.put(component.id, {module, component_state})
+
+          {:reply, :ok, %{s | components: components}}
+        else
+          {:reply, :ok, s}
+        end
+
+      :error ->
+        {:reply, :ok, s}
+    end
+  end
+
+  def handle_call(:tui_state, _from, s), do: {:reply, s, s}
+
+  def handle_call({:set_show_hardware_cursor, enabled}, _from, s) do
+    if s.show_hardware_cursor != enabled do
+      s = %{s | show_hardware_cursor: enabled}
+      if not enabled, do: Terminal.hide_cursor(s.terminal)
+      {:reply, :ok, schedule_render(s)}
+    else
+      {:reply, :ok, s}
+    end
+  end
+
+  def handle_call({:set_clear_on_shrink, enabled}, _from, s) do
+    {:reply, :ok, %{s | clear_on_shrink: enabled}}
+  end
+
+  def handle_call({:set_focus, component}, _from, s) do
+    s = apply_focused(s, s.focused, false)
+    s = %{s | focused: component}
+    s = apply_focused(s, component, true)
+    {:reply, :ok, s}
+  end
+
+  def handle_call({:set_on_debug, f}, _from, s) do
+    {:reply, :ok, %{s | on_debug: f}}
+  end
+
+  def handle_call({:module_call, msg}, _from, s) do
+    if function_exported?(s.module, :handle_msg, 2) do
+      s.module.handle_msg(msg, s)
+    else
+      {:reply, {:error, :unknown_call}, s}
+    end
+  end
+
+  def handle_call({:add_input_listener, listener}, _from, s) do
+    id = make_ref()
+    s = %{s | input_listeners: s.input_listeners ++ [{id, listener}]}
+
+    remover = fn -> GenServer.cast(self(), {:remove_input_listener, id}) end
+
+    {:reply, remover, s}
+  end
+
+  def handle_call(:tui_start, _from, s) do
+    mod = s.module
+    s = %{s | stopped: false}
+    s = mod.before_terminal_start(s)
+
+    me = self()
+    on_input = fn data -> send(me, {:terminal_input, data}) end
+    on_resize = fn -> send(me, :request_render) end
+
+    Terminal.start(s.terminal, on_input, on_resize)
+    s = mod.after_terminal_start(s)
+    Terminal.hide_cursor(s.terminal)
+    {:reply, :ok, schedule_render(s)}
+  end
+
+  def handle_call(:tui_stop, _from, s) do
+    {:reply, :ok, do_stop(s)}
+  end
+
+  def handle_call(:render_now, _from, s) do
+    {:reply, :ok, s.module.do_render(s)}
+  end
+
+  def handle_call(:reset_render_state, _from, s) do
+    {:reply, :ok,
+     %{
+       s
+       | previous_lines: [],
+         previous_width: -1,
+         previous_height: -1,
+         cursor_row: 0,
+         hardware_cursor_row: 0,
+         max_lines_rendered: 0,
+         previous_viewport_top: 0
+     }}
+  end
+
+  @impl true
+  def handle_cast({:update_component, id, fun}, s) do
+    case Map.fetch(s.components, id) do
+      {:ok, {module, component_state}} ->
+        s = %{
+          s
+          | components:
+              Map.put(s.components, id, {module, fun.(component_state)})
+        }
+
+        {:noreply, schedule_render(s)}
+
+      :error ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_cast({:remove_input_listener, id}, s) do
+    {:noreply,
+     %{
+       s
+       | input_listeners:
+           Enum.reject(s.input_listeners, fn {i, _} -> i == id end)
+     }}
+  end
+
+  def handle_cast({:fork_fiber, fun}, s) do
+    unless s.stopped, do: Task.start(fun)
+    {:noreply, s}
+  end
+
+  @impl true
+  def handle_info({:terminal_input, data}, s) do
+    {:noreply, handle_terminal_input(s, data)}
+  end
+
+  def handle_info(:request_render, s) do
+    {:noreply, schedule_render(s)}
+  end
+
+  def handle_info(:maybe_render, s) do
+    if s.stopped do
+      {:noreply, %{s | render_scheduled: false}}
+    else
+      elapsed_ms =
+        System.convert_time_unit(
+          System.monotonic_time() - s.last_render_ns,
+          :native,
+          :millisecond
+        )
+
+      if elapsed_ms >= min_render_interval_ms() do
+        {:noreply, s.module.do_render(%{s | render_scheduled: false})}
       else
-        fn data -> handle_terminal_input(tui, data) end
-      end
+        Process.send_after(
+          self(),
+          :maybe_render,
+          max(1, min_render_interval_ms() - elapsed_ms)
+        )
 
-    Terminal.start(term, on_input, fn -> request_render(tui) end)
-    mod.after_terminal_start(tui)
-    Terminal.hide_cursor(term)
-    request_render(tui)
-    :ok
-  end
-
-  def stop(tui) do
-    mod = tui.module
-    s0 = state(tui)
-    Ref.update(tui.ref, fn s -> %{s | stopped: true} end)
-
-    if s0.loop_pid do
-      send(s0.loop_pid, {:tui_stop, self()})
-
-      receive do
-        :tui_stopped -> :ok
-      after
-        1000 -> :ok
+        {:noreply, s}
       end
     end
-
-    mod.before_terminal_stop(tui)
-    s1 = state(tui)
-    Terminal.show_cursor(s1.terminal)
-    Terminal.stop(s1.terminal)
-    mod.after_terminal_stop(tui)
-    :ok
   end
 
-  def request_render(tui) do
-    Ref.update(tui.ref, fn s -> %{s | render_requested: true} end)
-    :ok
+  def handle_info({:start_interval, id, interval_ms}, s) do
+    if Map.has_key?(s.components, id) do
+      {:noreply, schedule_interval(s, id, interval_ms)}
+    else
+      {:noreply, s}
+    end
   end
 
-  def render_now(tui) do
-    with_render_lock(tui, fn -> tui.module.do_render(tui) end)
+  def handle_info({:stop_interval, id}, s) do
+    case Map.get(s.intervals, id) do
+      {timer, _ms} -> Process.cancel_timer(timer)
+      nil -> :ok
+    end
+
+    {:noreply, %{s | intervals: Map.delete(s.intervals, id)}}
   end
 
-  def reset_render_state(tui) do
-    Ref.update(tui.ref, fn s ->
-      %{
-        s
-        | previous_lines: [],
-          previous_width: -1,
-          previous_height: -1,
-          cursor_row: 0,
-          hardware_cursor_row: 0,
-          max_lines_rendered: 0,
-          previous_viewport_top: 0
-      }
-    end)
+  def handle_info({:interval_tick, id}, s) do
+    case Map.fetch(s.intervals, id) do
+      {:ok, {_timer, ms}} ->
+        case Map.fetch(s.components, id) do
+          {:ok, {module, component_state}} ->
+            component_state =
+              if function_exported?(module, :tick, 1),
+                do: module.tick(component_state),
+                else: component_state
+
+            s = %{
+              s
+              | components: Map.put(s.components, id, {module, component_state})
+            }
+
+            timer = Process.send_after(self(), {:interval_tick, id}, ms)
+            s = %{s | intervals: Map.put(s.intervals, id, {timer, ms})}
+            {:noreply, schedule_render(s)}
+
+          :error ->
+            {:noreply, s}
+        end
+
+      :error ->
+        {:noreply, s}
+    end
   end
 
-  def handle_terminal_input(tui, data) do
-    s = state(tui)
+  def handle_info(:invalidate, s) do
+    components =
+      Map.new(s.components, fn {id, {module, component_state}} ->
+        if function_exported?(module, :invalidate, 1) do
+          {id, {module, module.invalidate(component_state)}}
+        else
+          {id, {module, component_state}}
+        end
+      end)
 
-    if not s.stopped do
-      {current, consumed} =
-        run_listeners(s.input_listeners, data, s.input_listeners == [])
+    {:noreply, schedule_render(%{s | components: components})}
+  end
 
-      if not consumed and current != "" do
-        cond do
-          is_function(s.on_debug) and Keys.matches_key(current, "shift+ctrl+d") ->
-            s.on_debug.()
+  defp do_stop(s) do
+    mod = s.module
+    s = %{s | stopped: true}
+    s = mod.before_terminal_stop(s)
+    Terminal.show_cursor(s.terminal)
+    Terminal.stop(s.terminal)
+    mod.after_terminal_stop(s)
+  end
 
-          true ->
-            case s.focused do
-              %Component{} = c ->
-                Component.handle_input(c, current)
-                with_render_lock(tui, fn -> tui.module.do_render(tui) end)
+  defp schedule_render(s) do
+    if s.render_scheduled do
+      s
+    else
+      Process.send_after(self(), :maybe_render, min_render_interval_ms())
+      %{s | render_scheduled: true}
+    end
+  end
 
-              nil ->
-                :ok
+  defp schedule_interval(s, id, ms) do
+    case Map.get(s.intervals, id) do
+      {timer, _} -> Process.cancel_timer(timer)
+      nil -> :ok
+    end
+
+    timer = Process.send_after(self(), {:interval_tick, id}, ms)
+    %{s | intervals: Map.put(s.intervals, id, {timer, ms})}
+  end
+
+  defp apply_focused(s, component, focused) do
+    case component do
+      %Component{id: id, module: module} ->
+        case Map.fetch(s.components, id) do
+          {:ok, {^module, component_state}} ->
+            if function_exported?(module, :set_focused, 2) do
+              %{
+                s
+                | components:
+                    Map.put(
+                      s.components,
+                      id,
+                      {module, module.set_focused(component_state, focused)}
+                    )
+              }
+            else
+              s
             end
+
+          _ ->
+            s
+        end
+
+      nil ->
+        s
+    end
+  end
+
+  defp handle_terminal_input(s, data) do
+    if s.stopped do
+      s
+    else
+      {consumed, s} =
+        if s.module == AgentTui.TuiAltScreen do
+          AgentTui.TuiAltScreen.handle_input(s, data)
+        else
+          {false, s}
+        end
+
+      if consumed do
+        s
+      else
+        {current, consumed} = run_listeners(s.input_listeners, data)
+
+        if consumed or current == "" do
+          s
+        else
+          cond do
+            is_function(s.on_debug) and
+                Keys.matches_key(current, "shift+ctrl+d") ->
+              s.on_debug.()
+              s
+
+            true ->
+              case s.focused do
+                %Component{} = c ->
+                  s = dispatch_input(s, c, current)
+                  s.module.do_render(s)
+
+                nil ->
+                  s
+              end
+          end
         end
       end
     end
-
-    :ok
   end
 
-  def render(tui, width), do: Component.container_render(tui, width)
+  defp dispatch_input(s, %Component{id: id, module: module}, data) do
+    if function_exported?(module, :handle_input, 3) do
+      case Map.fetch(s.components, id) do
+        {:ok, {^module, component_state}} ->
+          env = make_env(s)
+          Env.clear_updates()
+          component_state = module.handle_input(component_state, data, env)
 
-  def invalidate(tui), do: Component.invalidate_children(tui)
+          components =
+            s.components
+            |> Map.merge(Env.take_updates())
+            |> Map.put(id, {module, component_state})
 
-  def do_render(tui) do
-    s = state(tui)
+          %{s | components: components}
 
-    if not s.stopped do
-      Ref.update(tui.ref, fn st ->
-        %{st | render_requested: false, last_render_ns: System.monotonic_time()}
-      end)
-
-      s = state(tui)
-      term = s.terminal
-      width = Terminal.columns(term)
-      height = Terminal.rows(term)
-
-      width_changed = s.previous_width != 0 and s.previous_width != width
-      height_changed = s.previous_height != 0 and s.previous_height != height
-
-      previous_buffer_length =
-        if s.previous_height > 0,
-          do: s.previous_viewport_top + s.previous_height,
-          else: height
-
-      prev_viewport_top =
-        if height_changed,
-          do: max(0, previous_buffer_length - height),
-          else: s.previous_viewport_top
-
-      new_lines =
-        render(tui, width)
-        |> Enum.map(&strip_osc133_prefix/1)
-        |> resolve_fake_cursors(s.show_hardware_cursor)
-
-      {cursor_pos, new_lines} = extract_cursor_position(new_lines, height)
-      new_lines = apply_line_resets(new_lines)
-
-      ctx = %{
-        tui: tui,
-        terminal: term,
-        width: width,
-        height: height,
-        new_lines: new_lines,
-        cursor_pos: cursor_pos,
-        state: s
-      }
-
-      cond do
-        s.previous_lines == [] and not width_changed and not height_changed ->
-          full_render(ctx, false)
-
-        width_changed or height_changed ->
-          full_render(ctx, true)
-
-        s.clear_on_shrink and length(new_lines) < s.max_lines_rendered ->
-          full_render(ctx, true)
-
-        true ->
-          render_diff(ctx, prev_viewport_top)
+        :error ->
+          s
       end
+    else
+      s
     end
-
-    :ok
   end
+
+  defp run_listeners(listeners, data), do: run_listeners(listeners, data, false)
 
   defp run_listeners([], current, consumed), do: {current, consumed}
 
   defp run_listeners([{_, listener} | rest], current, consumed) do
     case listener.(current) do
       :consume -> {current, true}
-      {:rewrite, s} -> run_listeners(rest, s, consumed)
+      {:rewrite, data} -> run_listeners(rest, data, consumed)
       :continue -> run_listeners(rest, current, consumed)
     end
   end
 
-  defp with_render_lock(tui, fun) do
-    lock = state(tui).render_lock
-    acquire_render_lock(lock)
-    fun.()
-    release_render_lock(lock)
-  end
-
-  defp acquire_render_lock(lock) do
-    unless :atomics.compare_exchange(lock, 1, 0, 1) == :ok do
-      Process.sleep(1)
-      acquire_render_lock(lock)
-    end
-
-    :ok
-  end
-
-  defp release_render_lock(lock), do: :atomics.put(lock, 1, 0)
-
-  defp render_loop(tui) do
-    s = state(tui)
-
+  def do_render(s) do
     if s.stopped do
-      :ok
+      s
     else
-      if s.render_requested do
-        now = System.monotonic_time()
-
-        elapsed_ms =
-          System.convert_time_unit(
-            now - s.last_render_ns,
-            :native,
-            :millisecond
-          )
-
-        lock = s.render_lock
-
-        if elapsed_ms >= min_render_interval_ms() and
-             :atomics.compare_exchange(lock, 1, 0, 1) == :ok do
-          tui.module.do_render(tui)
-          release_render_lock(lock)
-        end
-      end
-
-      receive do
-        {:tui_input, data} ->
-          handle_terminal_input(tui, data)
-          render_loop(tui)
-
-        {:tui_stop, from} ->
-          send(from, :tui_stopped)
-          :ok
-      after
-        4 ->
-          render_loop(tui)
-      end
+      Env.clear_updates()
+      s = do_render_frame(s)
+      flush_render_updates(s)
     end
+  end
+
+  defp do_render_frame(s) do
+    s = %{s | last_render_ns: System.monotonic_time()}
+    term = s.terminal
+    width = Terminal.columns(term)
+    height = Terminal.rows(term)
+
+    width_changed = s.previous_width != 0 and s.previous_width != width
+    height_changed = s.previous_height != 0 and s.previous_height != height
+
+    previous_buffer_length =
+      if s.previous_height > 0,
+        do: s.previous_viewport_top + s.previous_height,
+        else: height
+
+    prev_viewport_top =
+      if height_changed,
+        do: max(0, previous_buffer_length - height),
+        else: s.previous_viewport_top
+
+    {new_lines, s} = render_children(s, width)
+
+    new_lines =
+      new_lines
+      |> Enum.map(&strip_osc133_prefix/1)
+      |> resolve_fake_cursors(s.show_hardware_cursor)
+
+    {cursor_pos, new_lines} = extract_cursor_position(new_lines, height)
+    new_lines = apply_line_resets(new_lines)
+
+    ctx = %{
+      terminal: term,
+      width: width,
+      height: height,
+      new_lines: new_lines,
+      cursor_pos: cursor_pos,
+      state: s
+    }
+
+    cond do
+      s.previous_lines == [] and not width_changed and not height_changed ->
+        full_render(ctx, false)
+
+      width_changed or height_changed ->
+        full_render(ctx, true)
+
+      s.clear_on_shrink and length(new_lines) < s.max_lines_rendered ->
+        full_render(ctx, true)
+
+      true ->
+        render_diff(ctx, prev_viewport_top)
+    end
+  end
+
+  defp render_children(s, width) do
+    env = make_env(s)
+
+    lines =
+      Enum.flat_map(s.children, fn child ->
+        Env.render_component(env, child, max(1, width))
+      end)
+
+    {lines, s}
   end
 
   defp writer_new, do: {[], 0}
@@ -597,20 +817,28 @@ defmodule AgentTui.Tui do
     writer_new()
   end
 
+  defp append({kind, w}, data) do
+    case writer_append(w, data) do
+      {:pending, w} -> {kind, w}
+      {:flushed, w} -> {:flushed, w}
+    end
+  end
+
+  defp flush({:pending, w}, terminal), do: writer_flush(w, terminal)
+  defp flush({:flushed, w}, terminal), do: writer_flush(w, terminal)
+
   defp full_render(ctx, clear) do
     %{
-      tui: tui,
       terminal: term,
+      width: width,
+      height: height,
       new_lines: new_lines,
       cursor_pos: cursor_pos,
-      height: height
+      state: s
     } = ctx
 
     new_count = length(new_lines)
-
-    Ref.update(tui.ref, fn s ->
-      %{s | full_redraw_count: s.full_redraw_count + 1}
-    end)
+    s = %{s | full_redraw_count: s.full_redraw_count + 1}
 
     w = {:pending, writer_new()}
 
@@ -627,49 +855,33 @@ defmodule AgentTui.Tui do
 
     w = append(w, "\e[?2026l")
 
-    case w do
-      {:pending, w} -> writer_flush(w, term)
-      {:flushed, w} -> writer_flush(w, term)
-    end
+    flush(w, term)
 
-    Ref.update(tui.ref, fn s ->
-      cursor_row = max(0, new_count - 1)
+    cursor_row = max(0, new_count - 1)
 
-      s = %{
-        s
-        | cursor_row: cursor_row,
-          hardware_cursor_row: cursor_row,
-          max_lines_rendered:
-            if(clear, do: new_count, else: max(s.max_lines_rendered, new_count))
-      }
+    s = %{
+      s
+      | cursor_row: cursor_row,
+        hardware_cursor_row: cursor_row,
+        max_lines_rendered:
+          if(clear, do: new_count, else: max(s.max_lines_rendered, new_count))
+    }
 
-      buffer_length = max(height, new_count)
-      %{s | previous_viewport_top: max(0, buffer_length - height)}
-    end)
+    buffer_length = max(height, new_count)
+    s = %{s | previous_viewport_top: max(0, buffer_length - height)}
 
-    position_hardware_cursor(tui, cursor_pos, new_count)
+    s = position_hardware_cursor(s, cursor_pos, new_count)
 
-    Ref.update(tui.ref, fn s ->
-      %{
-        s
-        | previous_lines: new_lines,
-          previous_width: ctx.width,
-          previous_height: height
-      }
-    end)
-
-    :ok
-  end
-
-  defp append({kind, w}, data) do
-    case writer_append(w, data) do
-      {:pending, w} -> {kind, w}
-      {:flushed, w} -> {:flushed, w}
-    end
+    %{
+      s
+      | previous_lines: new_lines,
+        previous_width: width,
+        previous_height: height
+    }
   end
 
   defp render_diff(ctx, prev_viewport_top0) do
-    %{tui: tui, new_lines: new_lines, height: height} = ctx
+    %{new_lines: new_lines, height: height} = ctx
     s = ctx.state
     previous_lines = s.previous_lines
     new_count = length(new_lines)
@@ -693,17 +905,13 @@ defmodule AgentTui.Tui do
 
     cond do
       first_changed == -1 ->
-        position_hardware_cursor(tui, ctx.cursor_pos, new_count)
+        s = position_hardware_cursor(s, ctx.cursor_pos, new_count)
 
-        Ref.update(tui.ref, fn st ->
-          %{
-            st
-            | previous_viewport_top: prev_viewport_top0,
-              previous_height: height
-          }
-        end)
-
-        :ok
+        %{
+          s
+          | previous_viewport_top: prev_viewport_top0,
+            previous_height: height
+        }
 
       first_changed >= new_count ->
         render_shrink(
@@ -731,79 +939,75 @@ defmodule AgentTui.Tui do
   end
 
   defp render_shrink(ctx) do
-    %{tui: tui, terminal: term, new_lines: new_lines, height: height} = ctx
+    %{terminal: term, new_lines: new_lines, height: height} = ctx
     s = ctx.state
     new_count = length(new_lines)
     prev_count = length(s.previous_lines)
     prev_viewport_top = ctx.prev_viewport_top
 
-    if prev_count > new_count do
-      w = {:pending, writer_new()}
-      target_row = max(0, new_count - 1)
+    s =
+      if prev_count > new_count do
+        w = {:pending, writer_new()}
+        target_row = max(0, new_count - 1)
 
-      if target_row >= prev_viewport_top do
-        line_diff =
-          target_row - prev_viewport_top -
-            (s.hardware_cursor_row - prev_viewport_top)
+        if target_row >= prev_viewport_top do
+          line_diff =
+            target_row - prev_viewport_top -
+              (s.hardware_cursor_row - prev_viewport_top)
 
-        w =
-          cond do
-            line_diff > 0 -> append(w, "\e[#{line_diff}B")
-            line_diff < 0 -> append(w, "\e[#{-line_diff}A")
-            true -> w
+          w =
+            cond do
+              line_diff > 0 -> append(w, "\e[#{line_diff}B")
+              line_diff < 0 -> append(w, "\e[#{line_diff}A")
+              true -> w
+            end
+
+          w = append(w, "\r")
+          extra_lines = prev_count - new_count
+
+          if extra_lines <= height do
+            clear_start_offset = if new_count == 0, do: 0, else: 1
+
+            w =
+              if extra_lines > 0 and clear_start_offset > 0,
+                do: append(w, "\e[#{clear_start_offset}B"),
+                else: w
+
+            w =
+              Enum.reduce(0..(extra_lines - 1), w, fn i, w ->
+                w = append(w, "\r\e[2K")
+                if i < extra_lines - 1, do: append(w, "\e[1B"), else: w
+              end)
+
+            move_back = max(0, extra_lines - 1 + clear_start_offset)
+            w = if move_back > 0, do: append(w, "\e[#{move_back}A"), else: w
+            w = append(w, "\e[?2026l")
+            flush(w, term)
+
+            %{s | cursor_row: target_row, hardware_cursor_row: target_row}
+          else
+            full_render(ctx, true)
           end
-
-        w = append(w, "\r")
-        extra_lines = prev_count - new_count
-
-        if extra_lines <= height do
-          clear_start_offset = if new_count == 0, do: 0, else: 1
-
-          w =
-            if extra_lines > 0 and clear_start_offset > 0,
-              do: append(w, "\e[#{clear_start_offset}B"),
-              else: w
-
-          w =
-            Enum.reduce(0..(extra_lines - 1), w, fn i, w ->
-              w = append(w, "\r\e[2K")
-              if i < extra_lines - 1, do: append(w, "\e[1B"), else: w
-            end)
-
-          move_back = max(0, extra_lines - 1 + clear_start_offset)
-          w = if move_back > 0, do: append(w, "\e[#{move_back}A"), else: w
-          w = append(w, "\e[?2026l")
-          flush(w, term)
-
-          Ref.update(tui.ref, fn st ->
-            %{st | cursor_row: target_row, hardware_cursor_row: target_row}
-          end)
         else
           full_render(ctx, true)
         end
       else
-        full_render(ctx, true)
+        s
       end
-    end
 
-    position_hardware_cursor(tui, ctx.cursor_pos, new_count)
+    s = position_hardware_cursor(s, ctx.cursor_pos, new_count)
 
-    Ref.update(tui.ref, fn st ->
-      %{
-        st
-        | previous_lines: new_lines,
-          previous_width: ctx.width,
-          previous_height: height,
-          previous_viewport_top: ctx.prev_viewport_top
-      }
-    end)
-
-    :ok
+    %{
+      s
+      | previous_lines: new_lines,
+        previous_width: ctx.width,
+        previous_height: height,
+        previous_viewport_top: ctx.prev_viewport_top
+    }
   end
 
   defp render_partial(ctx) do
     %{
-      tui: tui,
       terminal: term,
       width: width,
       height: height,
@@ -863,7 +1067,7 @@ defmodule AgentTui.Tui do
       render_partial_lines(w, new_lines, first_changed, render_end, width)
 
     if width_exceeded do
-      stop(tui)
+      do_stop(s)
 
       raise ArgumentError,
             "Rendered line #{width_exceeded} exceeds terminal width " <>
@@ -896,33 +1100,27 @@ defmodule AgentTui.Tui do
     w = append(w, "\e[?2026l")
     flush(w, term)
 
-    Ref.update(tui.ref, fn st ->
-      st = %{
-        st
-        | cursor_row: max(0, new_count - 1),
-          hardware_cursor_row: final_cursor_row,
-          max_lines_rendered: max(st.max_lines_rendered, new_count)
-      }
+    s = %{
+      s
+      | cursor_row: max(0, new_count - 1),
+        hardware_cursor_row: final_cursor_row,
+        max_lines_rendered: max(s.max_lines_rendered, new_count)
+    }
 
-      %{
-        st
-        | previous_viewport_top:
-            max(prev_viewport_top, final_cursor_row - height + 1)
-      }
-    end)
+    s = %{
+      s
+      | previous_viewport_top:
+          max(prev_viewport_top, final_cursor_row - height + 1)
+    }
 
-    position_hardware_cursor(tui, ctx.cursor_pos, new_count)
+    s = position_hardware_cursor(s, ctx.cursor_pos, new_count)
 
-    Ref.update(tui.ref, fn st ->
-      %{
-        st
-        | previous_lines: new_lines,
-          previous_width: width,
-          previous_height: height
-      }
-    end)
-
-    :ok
+    %{
+      s
+      | previous_lines: new_lines,
+        previous_width: width,
+        previous_height: height
+    }
   end
 
   defp render_partial_lines(w, new_lines, i, render_end, width)
@@ -930,7 +1128,6 @@ defmodule AgentTui.Tui do
     if Utils.visible_width(Enum.at(new_lines, i)) > width do
       {w, i}
     else
-      w = if i > 0, do: w, else: w
       w = append(w, "\e[2K")
       w = append(w, Enum.at(new_lines, i))
       render_partial_lines(w, new_lines, i + 1, render_end, width)
@@ -939,9 +1136,6 @@ defmodule AgentTui.Tui do
 
   defp render_partial_lines(w, _new_lines, _i, _render_end, _width),
     do: {w, nil}
-
-  defp flush({:pending, w}, terminal), do: writer_flush(w, terminal)
-  defp flush({:flushed, w}, terminal), do: writer_flush(w, terminal)
 
   defp changed_range(previous_lines, new_lines) do
     max_lines = max(length(new_lines), length(previous_lines))
@@ -962,17 +1156,18 @@ defmodule AgentTui.Tui do
     end)
   end
 
-  defp position_hardware_cursor(tui, cursor_pos, total_lines) do
-    s = state(tui)
+  defp position_hardware_cursor(s, cursor_pos, total_lines) do
     term = s.terminal
 
     case cursor_pos do
       nil ->
         Terminal.hide_cursor(term)
+        s
 
       {row, col} ->
         if total_lines <= 0 do
           Terminal.hide_cursor(term)
+          s
         else
           target_row = max(0, min(row, total_lines - 1))
           target_col = max(0, col)
@@ -987,16 +1182,14 @@ defmodule AgentTui.Tui do
 
           Terminal.write(term, buf)
 
-          Ref.update(tui.ref, fn st ->
-            %{st | hardware_cursor_row: target_row}
-          end)
+          s = %{s | hardware_cursor_row: target_row}
 
           if s.show_hardware_cursor,
             do: Terminal.show_cursor(term),
             else: Terminal.hide_cursor(term)
+
+          s
         end
     end
-
-    :ok
   end
 end

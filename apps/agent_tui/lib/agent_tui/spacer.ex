@@ -1,22 +1,14 @@
 defmodule AgentTui.Spacer do
-  alias AgentTui.{Component, Ref}
+  alias AgentTui.{Component, Tui}
 
   defstruct lines: 1
 
-  def new(opts \\ []) do
-    Component.new(__MODULE__, %__MODULE__{lines: Keyword.get(opts, :lines, 1)})
-  end
+  def init(opts \\ []), do: %__MODULE__{lines: Keyword.get(opts, :lines, 1)}
 
-  def set_lines(component, n) do
-    Ref.update(component.ref, fn state -> %{state | lines: n} end)
-  end
+  def new(tui, opts \\ []), do: Tui.register(tui, __MODULE__, opts)
 
-  def render(component, _width) do
-    n =
-      component
-      |> Component.state()
-      |> Map.fetch!(:lines)
+  def set_lines(component, n),
+    do: Component.update(component, &%{&1 | lines: n})
 
-    List.duplicate("", n)
-  end
+  def render(state, _width, _env), do: {List.duplicate("", state.lines), state}
 end

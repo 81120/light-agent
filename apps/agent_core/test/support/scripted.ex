@@ -1,59 +1,88 @@
 defmodule AgentCoreTest.Scripted do
   @moduledoc false
 
-  alias AgentCore.{Ref, Signal, Types}
+  use GenServer
 
-  alias AgentCore.Types.{AssistantMessage, Usage}
+  alias AgentCore.{Message, Signal}
+  alias AgentCore.Message.{AssistantMessage, Usage}
 
-  def create(steps, opts \\ []) do
+  def start_link(steps, opts \\ []) do
     chunk_size = Keyword.get(opts, :chunk_size, 8)
-    remaining = Ref.new(steps)
-    next_id = Ref.new(0)
 
-    fn model, _context, options, emit ->
-      signal = Map.get(options, :signal)
+    {:ok, pid} =
+      GenServer.start_link(__MODULE__, %{
+        steps: steps,
+        chunk_size: chunk_size,
+        next_id: 0
+      })
 
-      aborted = fn reason, message ->
-        message =
-          assistant(model, [], stop_reason: reason, error_message: message)
+    {:ok, stream_fn(pid)}
+  end
 
-        emit.({:assistant_error, reason, message})
-        message
-      end
-
-      if signal != nil and Signal.aborted?(signal) do
-        aborted.(:aborted, "Operation aborted")
-      else
-        case Ref.get(remaining) do
-          [] ->
-            aborted.(:error, "Scripted provider script exhausted")
-
-          [step | rest] ->
-            Ref.put(remaining, rest)
-
-            case step do
-              :cancel ->
-                aborted.(:aborted, "Operation aborted")
-
-              {:fail, message} ->
-                message =
-                  assistant(model, [],
-                    stop_reason: :error,
-                    error_message: message
-                  )
-
-                emit.({:assistant_error, :error, message})
-                message
-
-              {:say, text} ->
-                say(model, text, chunk_size, emit)
-
-              {:call_tools, calls} ->
-                call_tools(model, calls, next_id, emit)
-            end
-        end
-      end
+  defp stream_fn(pid) do
+    fn model, context, options, emit ->
+      GenServer.call(pid, {:stream, model, context, options, emit})
     end
+  end
+
+  @impl true
+  def init(state), do: {:ok, state}
+
+  @impl true
+  def handle_call({:stream, model, _context, options, emit}, _from, state) do
+    signal = Map.get(options, :signal)
+
+    cond do
+      not is_nil(signal) and Signal.aborted?(signal) ->
+        message = aborted(model, emit)
+        {:reply, message, state}
+
+      state.steps == [] ->
+        message = failed(model, "Scripted provider script exhausted", emit)
+        {:reply, message, state}
+
+      true ->
+        [step | rest] = state.steps
+
+        {message, next_id} =
+          case step do
+            :cancel ->
+              {aborted(model, emit), state.next_id}
+
+            {:fail, message} ->
+              {failed(model, message, emit), state.next_id}
+
+            {:say, text} ->
+              {say(model, text, state.chunk_size, emit), state.next_id}
+
+            {:call_tools, calls} ->
+              call_tools(model, calls, state.next_id, emit)
+          end
+
+        {:reply, message, %{state | steps: rest, next_id: next_id}}
+    end
+  end
+
+  defp aborted(model, emit) do
+    message =
+      assistant(model, [],
+        stop_reason: :aborted,
+        error_message: "Operation aborted"
+      )
+
+    emit.({:assistant_error, :aborted, message})
+    message
+  end
+
+  defp failed(model, message, emit) do
+    message =
+      assistant(model, [],
+        stop_reason: :error,
+        error_message: message
+      )
+
+    emit.({:assistant_error, :error, message})
+    message
   end
 
   defp assistant(model, content, opts \\ []) do
@@ -65,80 +94,69 @@ defmodule AgentCoreTest.Scripted do
       usage: Usage.empty(),
       stop_reason: Keyword.get(opts, :stop_reason, :stop),
       error_message: Keyword.get(opts, :error_message),
-      timestamp: Types.now()
+      timestamp: Message.now()
     }
   end
 
   defp say(model, text, chunk_size, emit) do
     emit.({:assistant_start, assistant(model, [{:text, ""}])})
 
-    length = byte_size(text)
-    buffer = Ref.new("")
-
-    loop = fn loop, offset, first ->
-      if offset >= length do
-        partial = assistant(model, [{:text, Ref.get(buffer)}])
-
-        emit.({:text_end, 0, Ref.get(buffer), partial})
-      else
-        count = min(chunk_size, length - offset)
-        delta = binary_part(text, offset, count)
-
-        before = assistant(model, [{:text, Ref.get(buffer)}])
-        Ref.put(buffer, Ref.get(buffer) <> delta)
-        partial = assistant(model, [{:text, Ref.get(buffer)}])
-
-        if first do
-          emit.({:text_start, 0, before})
-          emit.({:text_delta, 0, delta, partial})
-        else
-          emit.({:text_delta, 0, delta, partial})
-        end
-
-        loop.(loop, offset + count, false)
-      end
-    end
-
-    loop.(loop, 0, true)
+    buffer = stream_text(model, text, chunk_size, 0, "", emit)
+    emit.({:text_end, 0, buffer, assistant(model, [{:text, buffer}])})
 
     final = assistant(model, [{:text, text}])
     emit.({:assistant_done, :stop, final})
     final
   end
 
+  defp stream_text(_model, text, _chunk_size, offset, buffer, _emit)
+       when offset >= byte_size(text),
+       do: buffer
+
+  defp stream_text(model, text, chunk_size, offset, buffer, emit) do
+    count = min(chunk_size, byte_size(text) - offset)
+    delta = binary_part(text, offset, count)
+
+    if offset == 0 do
+      emit.({:text_start, 0, assistant(model, [{:text, buffer}])})
+    end
+
+    buffer = buffer <> delta
+    emit.({:text_delta, 0, delta, assistant(model, [{:text, buffer}])})
+
+    stream_text(model, text, chunk_size, offset + count, buffer, emit)
+  end
+
   defp call_tools(model, calls, next_id, emit) do
     emit.({:assistant_start, assistant(model, [])})
 
-    content = Ref.new([])
+    {content, next_id} =
+      Enum.reduce(calls, {[], next_id}, fn {name, arguments},
+                                           {content, next_id} ->
+        next_id = next_id + 1
 
-    Enum.each(calls, fn {name, arguments} ->
-      Ref.update(next_id, &(&1 + 1))
+        call = %Message.ToolCall{
+          call_id: "call_#{next_id}",
+          name: name,
+          arguments: arguments,
+          arguments_error: nil
+        }
 
-      call = %Types.ToolCall{
-        call_id: "call_#{Ref.get(next_id)}",
-        name: name,
-        arguments: arguments,
-        arguments_error: nil
-      }
+        index = length(content)
 
-      index = length(Ref.get(content))
+        placeholder =
+          assistant(model, content ++ [{:tool_call, %{call | arguments: %{}}}])
 
-      placeholder =
-        assistant(
-          model,
-          Ref.get(content) ++ [{:tool_call, %{call | arguments: %{}}}]
-        )
+        emit.({:toolcall_start, index, placeholder})
 
-      emit.({:toolcall_start, index, placeholder})
+        content = content ++ [{:tool_call, call}]
+        emit.({:toolcall_end, index, call, assistant(model, content)})
 
-      Ref.put(content, Ref.get(content) ++ [{:tool_call, call}])
+        {content, next_id}
+      end)
 
-      partial = assistant(model, Ref.get(content))
-      emit.({:toolcall_end, index, call, partial})
-    end)
-
-    final = assistant(model, Ref.get(content), stop_reason: :tool_use)
+    final = assistant(model, content, stop_reason: :tool_use)
     emit.({:assistant_done, :tool_use, final})
-    final
+    {final, next_id}
   end
 end

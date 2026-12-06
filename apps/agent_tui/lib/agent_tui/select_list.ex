@@ -1,26 +1,25 @@
 defmodule AgentTui.SelectList do
-  alias AgentTui.{Component, Keybindings, Ref, Utils}
+  alias AgentTui.{Component, Keybindings, Tui, Utils}
 
   defmodule SelectItem do
-    @enforce_keys [:si_value, :si_label, :si_description]
-    defstruct [:si_value, :si_label, :si_description]
+    @enforce_keys [:value, :label, :description]
+    defstruct [:value, :label, :description]
   end
 
   defmodule SelectListTheme do
     @enforce_keys [
-      :sl_selected_prefix,
-      :sl_selected_text,
-      :sl_description,
-      :sl_scroll_info,
-      :sl_no_match
+      :selected_prefix,
+      :selected_text,
+      :description,
+      :scroll_info,
+      :no_match
     ]
-
     defstruct [
-      :sl_selected_prefix,
-      :sl_selected_text,
-      :sl_description,
-      :sl_scroll_info,
-      :sl_no_match
+      :selected_prefix,
+      :selected_text,
+      :description,
+      :scroll_info,
+      :no_match
     ]
   end
 
@@ -41,52 +40,65 @@ defmodule AgentTui.SelectList do
             on_cancel: nil,
             on_selection_change: nil
 
-  def new(initial_items, max_visible, theme) do
-    Component.new(__MODULE__, %__MODULE__{
+  def init(opts \\ []) do
+    items = Keyword.get(opts, :items, [])
+
+    %__MODULE__{
+      items: items,
+      filtered_items: items,
+      max_visible: Keyword.get(opts, :max_visible, 10),
+      theme: Keyword.fetch!(opts, :theme)
+    }
+  end
+
+  def new(tui, initial_items, max_visible, theme) do
+    Tui.register(tui, __MODULE__,
       items: initial_items,
-      filtered_items: initial_items,
       max_visible: max_visible,
       theme: theme
-    })
+    )
   end
 
   def set_items(component, new_items) do
-    Ref.update(component.ref, fn s -> %{s | items: new_items} end)
-    set_filter(component, "")
+    Component.update(component, fn s ->
+      set_filter_state(%{s | items: new_items}, "")
+    end)
   end
 
   def set_filter(component, filter) do
+    Component.update(component, &set_filter_state(&1, filter))
+  end
+
+  def set_filter_state(s, filter) do
     filter_lower = String.downcase(filter)
 
-    Ref.update(component.ref, fn s ->
-      filtered =
-        Enum.filter(s.items, fn item ->
-          String.starts_with?(String.downcase(item.si_value), filter_lower)
-        end)
+    filtered =
+      Enum.filter(s.items, fn item ->
+        String.starts_with?(String.downcase(item.value), filter_lower)
+      end)
 
-      %{s | filtered_items: filtered, selected_index: 0}
-    end)
+    %{s | filtered_items: filtered, selected_index: 0}
   end
 
   def set_selected_index(component, index) do
-    Ref.update(component.ref, fn s ->
-      count = length(s.filtered_items)
-      %{s | selected_index: max(0, min(index, count - 1))}
-    end)
+    Component.update(component, &set_selected_index_state(&1, index))
+  end
+
+  def set_selected_index_state(s, index) do
+    count = length(s.filtered_items)
+    %{s | selected_index: max(0, min(index, count - 1))}
   end
 
   def set_on_select(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_select: f} end)
+    do: Component.update(component, &%{&1 | on_select: f})
 
   def set_on_cancel(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_cancel: f} end)
+    do: Component.update(component, &%{&1 | on_cancel: f})
 
   def set_on_selection_change(component, f),
-    do: Ref.update(component.ref, fn s -> %{s | on_selection_change: f} end)
+    do: Component.update(component, &%{&1 | on_selection_change: f})
 
-  def handle_input(component, key_data) do
-    s = Component.state(component)
-
+  def handle_input(s, key_data, _env) do
     page_index =
       Keybindings.get_select_page_index(
         key_data,
@@ -104,8 +116,9 @@ defmodule AgentTui.SelectList do
             do: item_count - 1,
             else: s.selected_index - 1
 
-        Ref.update(component.ref, fn st -> %{st | selected_index: selected} end)
-        notify_selection_change(component)
+        s = %{s | selected_index: selected}
+        notify_selection_change(s)
+        s
 
       Keybindings.matches(key_data, "tui.select.down") ->
         selected =
@@ -113,18 +126,19 @@ defmodule AgentTui.SelectList do
             do: 0,
             else: s.selected_index + 1
 
-        Ref.update(component.ref, fn st -> %{st | selected_index: selected} end)
-        notify_selection_change(component)
+        s = %{s | selected_index: selected}
+        notify_selection_change(s)
+        s
 
       true ->
         case page_index do
           index when is_integer(index) ->
             if item_count != 0 and index != s.selected_index do
-              Ref.update(component.ref, fn st ->
-                %{st | selected_index: index}
-              end)
-
-              notify_selection_change(component)
+              s = %{s | selected_index: index}
+              notify_selection_change(s)
+              s
+            else
+              s
             end
 
           nil ->
@@ -132,36 +146,29 @@ defmodule AgentTui.SelectList do
               Keybindings.matches(key_data, "tui.select.confirm") ->
                 case Enum.at(s.filtered_items, s.selected_index) do
                   %SelectItem{} = item ->
-                    case Component.state(component).on_select do
-                      f when is_function(f) -> f.(item)
-                      nil -> :ok
-                    end
+                    if is_function(s.on_select), do: s.on_select.(item)
+                    s
 
                   nil ->
-                    :ok
+                    s
                 end
 
               Keybindings.matches(key_data, "tui.select.cancel") ->
-                case s.on_cancel do
-                  f when is_function(f) -> f.()
-                  nil -> :ok
-                end
+                if is_function(s.on_cancel), do: s.on_cancel.()
+                s
 
               true ->
-                :ok
+                s
             end
         end
     end
-
-    :ok
   end
 
-  def render(component, width) do
-    s = Component.state(component)
+  def render(s, width, _env) do
     theme = s.theme
 
     if s.filtered_items == [] do
-      [theme.sl_no_match.("  No matching commands")]
+      {[theme.no_match.("  No matching commands")], s}
     else
       primary_column_width = get_primary_column_width()
       {start_index, end_index} = get_visible_range(s)
@@ -185,7 +192,7 @@ defmodule AgentTui.SelectList do
 
           lines ++
             [
-              theme.sl_scroll_info.(
+              theme.scroll_info.(
                 Utils.truncate_to_width(scroll_text, width - 2, ellipsis: "")
               )
             ]
@@ -193,7 +200,7 @@ defmodule AgentTui.SelectList do
           lines
         end
 
-      lines
+      {lines, s}
     end
   end
 
@@ -224,7 +231,7 @@ defmodule AgentTui.SelectList do
 
   defp render_item(s, item, index, width, primary_column_width) do
     is_selected = index == s.selected_index
-    description = normalize_description(item.si_description)
+    description = normalize_description(item.description)
     prefix = if is_selected, do: "→ ", else: "  "
     prefix_width = Utils.visible_width(prefix)
 
@@ -246,7 +253,7 @@ defmodule AgentTui.SelectList do
         truncated_value = truncate_primary(item, max_width)
 
         if is_selected,
-          do: s.theme.sl_selected_text.(prefix <> truncated_value),
+          do: s.theme.selected_text.(prefix <> truncated_value),
           else: prefix <> truncated_value
     end
   end
@@ -318,11 +325,11 @@ defmodule AgentTui.SelectList do
         Utils.truncate_to_width(description, remaining_width, ellipsis: "")
 
       if is_selected do
-        s.theme.sl_selected_text.(
+        s.theme.selected_text.(
           prefix <> truncated_value <> spacing <> truncated_desc
         )
       else
-        desc_text = s.theme.sl_description.(spacing <> truncated_desc)
+        desc_text = s.theme.description.(spacing <> truncated_desc)
         prefix <> truncated_value <> desc_text
       end
     end
@@ -337,18 +344,13 @@ defmodule AgentTui.SelectList do
   end
 
   defp get_display_value(item) do
-    if item.si_label == "", do: item.si_value, else: item.si_label
+    if item.label == "", do: item.value, else: item.label
   end
 
-  defp notify_selection_change(component) do
-    s = Component.state(component)
-
+  defp notify_selection_change(s) do
     case Enum.at(s.filtered_items, s.selected_index) do
       %SelectItem{} = item ->
-        case s.on_selection_change do
-          f when is_function(f) -> f.(item)
-          nil -> :ok
-        end
+        if is_function(s.on_selection_change), do: s.on_selection_change.(item)
 
       nil ->
         :ok

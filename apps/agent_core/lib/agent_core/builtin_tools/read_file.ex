@@ -2,10 +2,10 @@ defmodule AgentCore.BuiltinTools.ReadFile do
   @moduledoc false
 
   alias AgentCore.BuiltinTools.ToolHelpers
-  alias AgentCore.{Schema, Types}
+  alias AgentCore.{Schema, Tool}
 
   def create(cwd \\ nil) do
-    Types.make_tool(
+    Tool.build(
       "read_file",
       "Read a UTF-8 text file. Returns at most 2000 lines by default. Use offset " <>
         "and limit to page through larger files.",
@@ -49,7 +49,7 @@ defmodule AgentCore.BuiltinTools.ReadFile do
             shown
           end
 
-        Types.tool_text(text,
+        Tool.text(text,
           details: %{
             "path" => path,
             "total_lines" => total,

@@ -1,7 +1,7 @@
 defmodule AgentTui.MarkdownTest do
   use ExUnit.Case, async: true
 
-  alias AgentTui.{Component, Markdown, Theme, Utils}
+  alias AgentTui.{Component, Markdown, Theme, Tui, Utils, VirtualTerminal}
 
   defp md_lines(text, width), do: Markdown.render_markdown(width, text)
 
@@ -55,15 +55,17 @@ defmodule AgentTui.MarkdownTest do
   end
 
   test "component" do
-    m = Markdown.new()
+    {:ok, vt} = VirtualTerminal.start_link(80, 24)
+    {:ok, tui} = Tui.start_link(vt)
+    m = Markdown.new(tui)
     Markdown.set_text(m, "# Hi")
-    first = Markdown.render(m, 20)
-    second = Markdown.render(m, 20)
+    first = Component.render(m, 20)
+    second = Component.render(m, 20)
     assert second == first
     assert Component.state(m).cached_lines == first
     assert Component.state(m).cached_width == 20
     Markdown.set_text(m, "# Bye")
-    third = Markdown.render(m, 20)
+    third = Component.render(m, 20)
     refute third == first
     assert Component.state(m).cached_lines == third
   end

@@ -1,11 +1,7 @@
 defmodule AgentTui.Layout do
   @moduledoc false
 
-  alias AgentTui.Component
-  alias AgentTui.ScrollView
-  alias AgentTui.Theme
-  alias AgentTui.Tui
-  alias AgentTui.Utils
+  alias AgentTui.{Env, ScrollView, Theme, Tui, Utils}
 
   @int_max 4_611_686_018_427_387_903
 
@@ -17,32 +13,32 @@ defmodule AgentTui.Layout do
 
   defmodule Opts do
     @moduledoc false
-    defstruct so_basis: nil,
-              so_grow: 0,
-              so_shrink: 1,
-              so_min: 0,
-              so_max: nil,
-              so_visible: nil,
-              so_bg: nil
+    defstruct basis: nil,
+              grow: 0,
+              shrink: 1,
+              min: 0,
+              max: nil,
+              visible: nil,
+              bg: nil
   end
 
   defmodule Box do
     @moduledoc false
-    defstruct b_component: nil,
-              b_rect: nil,
-              b_clip: nil,
-              b_children: [],
-              b_lines: nil,
-              b_line_offset: 0,
-              b_scroll_view: nil,
-              b_bg: nil
+    defstruct component: nil,
+              rect: nil,
+              clip: nil,
+              children: [],
+              lines: nil,
+              line_offset: 0,
+              scroll_view: nil,
+              bg: nil
   end
 
   defmodule Frame do
     @moduledoc false
-    defstruct f_lines: [],
-              f_root: nil,
-              f_primary_scroll_view: nil
+    defstruct lines: [],
+              root: nil,
+              primary_scroll_view: nil
   end
 
   def default_opts do
@@ -51,13 +47,13 @@ defmodule AgentTui.Layout do
 
   def opts(opts \\ []) do
     %Opts{
-      so_basis: opts[:basis],
-      so_grow: opts[:grow] || 0,
-      so_shrink: opts[:shrink] || 1,
-      so_min: opts[:min_size] || 0,
-      so_max: opts[:max_size] || @int_max,
-      so_visible: opts[:visible],
-      so_bg: opts[:bg]
+      basis: opts[:basis],
+      grow: opts[:grow] || 0,
+      shrink: opts[:shrink] || 1,
+      min: opts[:min_size] || 0,
+      max: opts[:max_size] || @int_max,
+      visible: opts[:visible],
+      bg: opts[:bg]
     }
   end
 
@@ -71,14 +67,14 @@ defmodule AgentTui.Layout do
   end
 
   def clamp_size(size, o) do
-    max(o.so_min, min(o.so_max, max(0, size)))
+    max(o.min, min(o.max, max(0, size)))
   end
 
   def allocate_stack_sizes(opts, intrinsic, available, gap) do
     sizes =
       opts
       |> Enum.zip(intrinsic)
-      |> Enum.map(fn {o, v} -> clamp_size(o.so_basis || v, o) end)
+      |> Enum.map(fn {o, v} -> clamp_size(o.basis || v, o) end)
 
     case available do
       nil ->
@@ -218,46 +214,52 @@ defmodule AgentTui.Layout do
     end
   end
 
-  defp eligible?(:grow, o, size), do: o.so_grow > 0 and size < o.so_max
-  defp eligible?(:shrink, o, size), do: o.so_shrink > 0 and size > o.so_min
+  defp eligible?(:grow, o, size), do: o.grow > 0 and size < o.max
+  defp eligible?(:shrink, o, size), do: o.shrink > 0 and size > o.min
 
-  defp distribution_weight(:grow, o, _size), do: o.so_grow
-  defp distribution_weight(:shrink, o, size), do: o.so_shrink * max(1, size)
+  defp distribution_weight(:grow, o, _size), do: o.grow
+  defp distribution_weight(:shrink, o, size), do: o.shrink * max(1, size)
 
-  defp distribution_capacity(:grow, o, size), do: o.so_max - size
-  defp distribution_capacity(:shrink, o, size), do: size - o.so_min
+  defp distribution_capacity(:grow, o, size), do: o.max - size
+  defp distribution_capacity(:shrink, o, size), do: size - o.min
 
-  defp visible_entries(entries) do
+  defp visible_entries(entries, env) do
     Enum.filter(entries, fn {_tree, o} ->
-      if o.so_visible, do: o.so_visible.(), else: true
+      if o.visible, do: o.visible.(env), else: true
     end)
   end
 
   defp allocate_hstack_widths(opts, available, gap) do
-    intrinsic = Enum.map(opts, fn o -> o.so_basis || 0 end)
+    intrinsic = Enum.map(opts, fn o -> o.basis || 0 end)
     allocate_stack_sizes(opts, intrinsic, available, gap)
   end
 
-  def measure_height({:leaf, component}, width) do
-    length(Component.render(component, max(1, width)))
+  def measure_height({:leaf, component}, width, env) do
+    lines = Env.render_component(env, component, max(1, width))
+    length(lines)
   end
 
-  def measure_height({:vstack, gap, entries}, width) do
-    visible = visible_entries(entries)
+  def measure_height({:vstack, gap, entries}, width, env) do
+    visible = visible_entries(entries, env)
     opts = Enum.map(visible, fn {_tree, o} -> o end)
     trees = Enum.map(visible, fn {tree, _o} -> tree end)
 
     intrinsic =
-      Enum.map(Enum.zip(trees, opts), fn {child, o} ->
-        o.so_basis || measure_height(child, width)
+      Enum.zip(trees, opts)
+      |> Enum.map(fn {child, o} ->
+        if o.basis do
+          o.basis
+        else
+          measure_height(child, width, env)
+        end
       end)
 
     sizes = allocate_stack_sizes(opts, intrinsic, nil, gap)
     Enum.sum(sizes) + max(0, length(opts) - 1) * gap
   end
 
-  def measure_height({:hstack, gap, entries}, width) do
-    visible = visible_entries(entries)
+  def measure_height({:hstack, gap, entries}, width, env) do
+    visible = visible_entries(entries, env)
     opts = Enum.map(visible, fn {_tree, o} -> o end)
     trees = Enum.map(visible, fn {tree, _o} -> tree end)
 
@@ -266,40 +268,41 @@ defmodule AgentTui.Layout do
     else
       widths = allocate_hstack_widths(opts, width, gap)
 
-      widths
-      |> Enum.zip(trees)
-      |> Enum.map(fn {w, child} -> measure_height(child, max(1, w)) end)
-      |> Enum.max()
+      heights =
+        Enum.zip(widths, trees)
+        |> Enum.map(fn {w, child} -> measure_height(child, max(1, w), env) end)
+
+      Enum.max(heights)
     end
   end
 
-  def measure_height({:scroll, child, _state}, width) do
-    measure_height(child, width)
+  def measure_height({:scroll, child, _sv}, width, env) do
+    measure_height(child, width, env)
   end
 
   def translate_box(%Box{} = b, delta_y) do
-    rect = %{b.b_rect | y: b.b_rect.y + delta_y}
+    rect = %{b.rect | y: b.rect.y + delta_y}
 
     %{
       b
-      | b_rect: rect,
-        b_children: Enum.map(b.b_children, &translate_box(&1, delta_y))
+      | rect: rect,
+        children: Enum.map(b.children, &translate_box(&1, delta_y))
     }
   end
 
   def update_clips(%Box{} = b, parent_clip) do
-    clip = intersect_rect(b.b_rect, parent_clip)
+    clip = intersect_rect(b.rect, parent_clip)
 
     %{
       b
-      | b_clip: clip,
-        b_children: Enum.map(b.b_children, &update_clips(&1, clip))
+      | clip: clip,
+        children: Enum.map(b.children, &update_clips(&1, clip))
     }
   end
 
-  def layout_tree({:leaf, component}, x, y, width, height, clip, bg) do
+  def layout_tree({:leaf, component}, x, y, width, height, clip, bg, env) do
     safe_width = max(1, width)
-    lines = Component.render(component, safe_width)
+    lines = Env.render_component(env, component, safe_width)
 
     allocated =
       case height do
@@ -324,28 +327,33 @@ defmodule AgentTui.Layout do
     rect = %Rect{x: x, y: y, width: safe_width, height: allocated}
 
     box = %Box{
-      b_component: component,
-      b_rect: rect,
-      b_clip: intersect_rect(clip, rect),
-      b_children: [],
-      b_lines: lines,
-      b_line_offset: line_offset,
-      b_scroll_view: nil,
-      b_bg: bg
+      component: component,
+      rect: rect,
+      clip: intersect_rect(clip, rect),
+      children: [],
+      lines: lines,
+      line_offset: line_offset,
+      scroll_view: nil,
+      bg: bg
     }
 
     {box, nil}
   end
 
-  def layout_tree({:vstack, gap, entries}, x, y, width, height, clip, bg) do
+  def layout_tree({:vstack, gap, entries}, x, y, width, height, clip, bg, env) do
     safe_width = max(1, width)
-    visible = visible_entries(entries)
+    visible = visible_entries(entries, env)
     opts = Enum.map(visible, fn {_tree, o} -> o end)
     trees = Enum.map(visible, fn {tree, _o} -> tree end)
 
     intrinsic =
-      Enum.map(Enum.zip(trees, opts), fn {child, o} ->
-        o.so_basis || measure_height(child, safe_width)
+      Enum.zip(trees, opts)
+      |> Enum.map(fn {child, o} ->
+        if o.basis do
+          o.basis
+        else
+          measure_height(child, safe_width, env)
+        end
       end)
 
     sizes = allocate_stack_sizes(opts, intrinsic, height, gap)
@@ -371,29 +379,30 @@ defmodule AgentTui.Layout do
             safe_width,
             size,
             box_clip,
-            Enum.at(opts, i).so_bg
+            Enum.at(opts, i).bg,
+            env
           )
 
         {[child_box | acc], child_y + size + gap, primary || child_primary}
       end)
 
     box = %Box{
-      b_component: nil,
-      b_rect: rect,
-      b_clip: box_clip,
-      b_children: Enum.reverse(children),
-      b_lines: nil,
-      b_line_offset: 0,
-      b_scroll_view: nil,
-      b_bg: bg
+      component: nil,
+      rect: rect,
+      clip: box_clip,
+      children: Enum.reverse(children),
+      lines: nil,
+      line_offset: 0,
+      scroll_view: nil,
+      bg: bg
     }
 
     {box, primary}
   end
 
-  def layout_tree({:hstack, gap, entries}, x, y, width, height, clip, bg) do
+  def layout_tree({:hstack, gap, entries}, x, y, width, height, clip, bg, env) do
     safe_width = max(1, width)
-    visible = visible_entries(entries)
+    visible = visible_entries(entries, env)
     opts = Enum.map(visible, fn {_tree, o} -> o end)
     trees = Enum.map(visible, fn {tree, _o} -> tree end)
     widths = allocate_hstack_widths(opts, safe_width, gap)
@@ -419,7 +428,8 @@ defmodule AgentTui.Layout do
             max(0, child_width),
             height,
             box_clip,
-            Enum.at(opts, i).so_bg
+            Enum.at(opts, i).bg,
+            env
           )
 
         {[child_box | acc], child_x + child_width + gap,
@@ -429,7 +439,7 @@ defmodule AgentTui.Layout do
     children = Enum.reverse(children)
 
     natural_height =
-      Enum.map(children, fn child -> child.b_rect.height end)
+      Enum.map(children, fn child -> child.rect.height end)
       |> Enum.max(fn -> 0 end)
 
     allocated =
@@ -443,27 +453,37 @@ defmodule AgentTui.Layout do
     children = Enum.map(children, fn child -> update_clips(child, box_clip) end)
 
     box = %Box{
-      b_component: nil,
-      b_rect: rect,
-      b_clip: box_clip,
-      b_children: children,
-      b_lines: nil,
-      b_line_offset: 0,
-      b_scroll_view: nil,
-      b_bg: bg
+      component: nil,
+      rect: rect,
+      clip: box_clip,
+      children: children,
+      lines: nil,
+      line_offset: 0,
+      scroll_view: nil,
+      bg: bg
     }
 
     {box, primary}
   end
 
-  def layout_tree({:scroll, child, state}, x, y, width, height, clip, bg) do
+  def layout_tree({:scroll, child, sv}, x, y, width, height, clip, bg, env) do
     safe_width = max(1, width)
-    previous_scroll_top = ScrollView.scroll_top(state)
+    state = Env.component_state(env, sv)
+    previous_scroll_top = state.scroll_top
 
     {child_box, child_primary} =
-      layout_tree(child, x, y - previous_scroll_top, safe_width, nil, clip, nil)
+      layout_tree(
+        child,
+        x,
+        y - previous_scroll_top,
+        safe_width,
+        nil,
+        clip,
+        nil,
+        env
+      )
 
-    content_height = child_box.b_rect.height
+    content_height = child_box.rect.height
 
     viewport_height =
       case height do
@@ -471,29 +491,32 @@ defmodule AgentTui.Layout do
         h -> max(0, h)
       end
 
-    ScrollView.update_layout(state, content_height, viewport_height)
+    state =
+      ScrollView.update_layout_state(state, content_height, viewport_height)
+
+    Env.update_component(env, sv, fn _old -> state end)
 
     child_box =
       translate_box(
         child_box,
-        previous_scroll_top - ScrollView.scroll_top(state)
+        previous_scroll_top - state.scroll_top
       )
 
-    primary = child_primary || state
+    primary = child_primary || sv
 
     rect = %Rect{x: x, y: y, width: safe_width, height: viewport_height}
     child_clip = intersect_rect(clip, rect)
     child_box = update_clips(child_box, child_clip)
 
     box = %Box{
-      b_component: nil,
-      b_rect: rect,
-      b_clip: child_clip,
-      b_children: [child_box],
-      b_lines: nil,
-      b_line_offset: 0,
-      b_scroll_view: state,
-      b_bg: bg
+      component: nil,
+      rect: rect,
+      clip: child_clip,
+      children: [child_box],
+      lines: nil,
+      line_offset: 0,
+      scroll_view: sv,
+      bg: bg
     }
 
     {box, primary}
@@ -504,7 +527,7 @@ defmodule AgentTui.Layout do
   end
 
   defp find_cursor_line_loop(lines, i, n) when i < n do
-    if Tui.find_sub(Enum.at(lines, i), Tui.cursor_marker(), 0) do
+    if String.contains?(Enum.at(lines, i), Tui.cursor_marker()) do
       i
     else
       find_cursor_line_loop(lines, i + 1, n)
@@ -550,15 +573,15 @@ defmodule AgentTui.Layout do
     screen = paint_bg(b, screen, total_width)
     screen = paint_lines(b, screen, total_width)
 
-    Enum.reduce(b.b_children, screen, fn child, screen ->
+    Enum.reduce(b.children, screen, fn child, screen ->
       paint_box(child, screen, total_width)
     end)
   end
 
-  defp paint_bg(%Box{b_bg: nil}, screen, _total_width), do: screen
+  defp paint_bg(%Box{bg: nil}, screen, _total_width), do: screen
 
   defp paint_bg(
-         %Box{b_bg: bg_style, b_rect: rect, b_clip: clip},
+         %Box{bg: bg_style, rect: rect, clip: clip},
          screen,
          total_width
        ) do
@@ -578,14 +601,14 @@ defmodule AgentTui.Layout do
     end
   end
 
-  defp paint_lines(%Box{b_lines: nil}, screen, _total_width), do: screen
+  defp paint_lines(%Box{lines: nil}, screen, _total_width), do: screen
 
   defp paint_lines(
          %Box{
-           b_lines: lines,
-           b_line_offset: offset,
-           b_rect: rect,
-           b_clip: clip
+           lines: lines,
+           line_offset: offset,
+           rect: rect,
+           clip: clip
          },
          screen,
          total_width
@@ -624,16 +647,16 @@ defmodule AgentTui.Layout do
 
   defp paint_rows(screen, _row, _last_row, _fun), do: screen
 
-  def render_layout_frame(tree, width, height) do
+  def render_layout_frame(tree, width, height, env) do
     safe_width = max(1, width)
     safe_height = max(1, height)
     clip = %Rect{x: 0, y: 0, width: safe_width, height: safe_height}
 
     {root, primary} =
-      layout_tree(tree, 0, 0, safe_width, safe_height, clip, nil)
+      layout_tree(tree, 0, 0, safe_width, safe_height, clip, nil, env)
 
     lines = paint_box(root, List.duplicate("", safe_height), safe_width)
 
-    %Frame{f_lines: lines, f_root: root, f_primary_scroll_view: primary}
+    %Frame{lines: lines, root: root, primary_scroll_view: primary}
   end
 end
