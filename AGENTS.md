@@ -6,7 +6,7 @@ app — a smart personal agent. Follow these rules in every change.
 
 ## Apps
 
-Four Mix apps in this umbrella project, one directory each under `apps/`:
+Five Mix apps in this umbrella project, one directory each under `apps/`:
 
 ```
 agent_core/   fundamental agent building: AgentCore.Types, AgentCore.Agent
@@ -23,11 +23,17 @@ baymax/       the app: Baymax.Config (env/.env → provider), Baymax.Fmt
               (streaming view over agent events), Baymax.App (composition
               root + run loop), and Baymax.WebSearch (app-level tool);
               depends on agent_core, agent_llm, and agent_tui
+qwen/         local Qwen3 embedding + reranking: Qwen.Hub (Hugging Face
+              Hub cache: locate/ensure, standard models--ORG--NAME layout),
+              Qwen.Safetensors, Qwen.Tokenizer (byte-level BPE, NFC,
+              pretokenizer, merges), Qwen.Transformer (dense forward pass
+              as Nx.Defn over Emily.Backend/MLX), Qwen.Model (embed /
+              rerank); depends on emily, nx, jason, and req; no app deps
 ```
 
 - Module namespaces are `AgentCore.*`, `AgentLlm.*`, `AgentTui.*`,
-  `Baymax.*`; alias them (`alias AgentCore.{Types, Agent}`) at the top of
-  the using module.
+  `Baymax.*`, `Qwen.*`; alias them (`alias AgentCore.{Types, Agent}`) at
+  the top of the using module.
 - `agent_core` and `agent_tui` own supervised `Store` GenServers (named
   ETS tables `:agent_core_state` / `:agent_tui_state`) started by their
   `Application` modules; `AgentCore.Ref` / `AgentTui.Ref` replicate
@@ -37,7 +43,7 @@ baymax/       the app: Baymax.Config (env/.env → provider), Baymax.Fmt
 
 ```sh
 mix compile            # compile the whole umbrella
-mix test               # all suites (agent + agent_tui + baymax)
+mix test               # all suites (agent + agent_tui + baymax + qwen)
 mix format             # MUST be clean before finishing
 mix baymax             # the app (needs a TTY)
 ```
@@ -54,7 +60,7 @@ max length of each line is 80. Never hand-format; run `mix format`.
 
 - Prefer the standard library plus `Enum`/`Stream`/`String`; external
   deps are only `jason` (JSON) and `req` (HTTP), declared in
-  `agent_llm` and `baymax`.
+  `agent_llm` and `baymax` — plus `nx`/`emily` in the `qwen` app.
 - Pattern matching and the pipe operator over nested `case`/`if`.
 - Errors:
   - Escaping / programmer errors: `raise ArgumentError, "..."`.
@@ -166,17 +172,48 @@ max length of each line is 80. Never hand-format; run `mix format`.
   input matching; new bindings belong in
   `AgentTui.Keybindings`, not ad-hoc byte compares.
 
+## qwen rules (`apps/qwen/`)
+
+- `defn` inputs must not contain bare lists (`Nx.LazyContainer` raises
+  on `List`): the transformer struct keeps `layers` as a public list,
+  but `hidden_states/2` converts it to an index-keyed map before
+  entering the traced code.
+- Trace-time loops live in `deftransformp` (plain Elixir at trace
+  time); `Enum.reduce` and friends cannot run inside traced `defn`
+  bodies. `:math` is not callable in `defn` — precompute derived
+  scalars (attention `scale`) into `Cfg` (a `keep:` field, plain
+  Elixir at trace time).
+- `Nx.Container` derives require an explicit `containers:` list on
+  Nx 1.x; tensors inside `keep:` fields are forbidden.
+- Weights default to `Emily.Backend` (MLX); `Emily.Fast` kernels are
+  `deftransform`s with pure-Nx fallbacks, so the same code runs on
+  `Nx.BinaryBackend` (tests) and MLX (runtime). Mixed-backend ops are
+  fine: Emily handles `Nx.BinaryBackend` args transparently.
+- Hub cache conventions: honor `HF_HUB_CACHE`/`HF_HOME`/
+  `XDG_CACHE_HOME`, standard `models--ORG--NAME` layout, sha256 blobs
+  + symlinked snapshots. Tests never download: use `Hub.locate/2`
+  (read-only) and skip silently when the snapshot is absent;
+  `Hub.ensure!/2` is for runtime code only.
+- The OCaml `model.ml` `reranker_suffix` constant is corrupted on
+  disk; this port uses the official Qwen3-Reranker suffix
+  (`<|im_start|>think\n\n<|im_start|>assistant\n\n` tail).
+
 ## Testing
 
 - ExUnit suites live in `apps/agent_core/test`,
-  `apps/agent_tui/test`, and `apps/baymax/test` (config, formatting,
-  palette). 108 tests total, all ported from the OCaml suites.
+  `apps/agent_tui/test`, `apps/baymax/test`, and `apps/qwen/test`
+  (hub, safetensors, tokenizer + 45-case reference suite, transformer,
+  model). 148 tests total, all ported from the OCaml suites.
 - Agent tests use the `Scripted` provider (deterministic `stream_fn`) —
   never hit the network in tests.
 - TUI tests use `AgentTui.VirtualTerminal` / component `render`
   against lists of strings; assert on rendered lines or
   `AgentTui.Utils.visible_width`, never on raw composited alt-screen
   output (it contains ANSI resets).
+- qwen tests are hermetic (tiny in-memory models on
+  `Nx.BinaryBackend`); the real-model integration tests run only when
+  the Qwen snapshots are already in the HF cache (`Hub.locate/2` guard,
+  silent skip otherwise) and never download.
 - Every new layout node, component, or `Agent` feature needs a test in
   the matching suite; run `mix test` before finishing.
 - When updating code, keep everything around it consistent in the same
@@ -189,6 +226,6 @@ max length of each line is 80. Never hand-format; run `mix format`.
 
 No MCP, no session persistence, no retries/backoff, no Anthropic
 provider, no context compaction yet (see README "Next steps"). The
-`mlx_native` and `duckdb_native` packages from the OCaml tree were
-deliberately not ported. If a task touches one of those, confirm scope
-before building it.
+`duckdb_native` package from the OCaml tree was deliberately not
+ported (`mlx_native` became the `qwen` app). If a task touches one of
+those, confirm scope before building it.

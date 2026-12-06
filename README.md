@@ -17,9 +17,13 @@ It is a small, readable agent runtime rather than a full product:
   cooperative abort
 - an OpenAI-compatible streaming provider
 - filesystem/shell tools (`read_file`, `write_file`, `bash`)
-- 108 tests: 13 agent-runtime, 83 TUI, 2 agent_llm, and 10 baymax tests
-- idiomatic Elixir on the BEAM; `jason` (JSON) and `req` (HTTP) are the only
-  dependencies
+- local Qwen3 embedding/reranking (`qwen`): Qwen3-Embedding-0.6B and
+  Qwen3-Reranker-0.6B on Apple Silicon via Emily (MLX), with Hugging
+  Face Hub cache reuse and on-demand download
+- 148 tests: 13 agent-runtime, 83 TUI, 2 agent_llm, 10 baymax, and 40
+  qwen tests
+- idiomatic Elixir on the BEAM; `jason` (JSON) and `req` (HTTP) are the
+  only dependencies outside the `qwen` app (which adds `nx`/`emily`)
 
 ## Quick start
 
@@ -50,7 +54,7 @@ mix baymax          # full-screen personal agent chat (needs a TTY)
 
 ```
 .
-├── mix.exs               # umbrella: four apps under apps/
+├── mix.exs               # umbrella: five apps under apps/
 ├── config/config.exs     # shared config (logger filter for the fd-0 port)
 └── apps/
     ├── agent_core/       # fundamental agent building blocks
@@ -104,6 +108,13 @@ mix baymax          # full-screen personal agent chat (needs a TTY)
             ├── transcript.ex    # streaming transcript view over agent events
             ├── web_search.ex    # Tavily web search (registered when key set)
             └── app.ex           # composition root: components, layout, run loop
+    └── qwen/              # local Qwen3 embedding + reranking
+        └── lib/qwen/
+            ├── hub.ex          # HF Hub cache layout, download, locate/ensure
+            ├── safetensors.ex  # safetensors header parse + tensor load
+            ├── tokenizer.ex    # byte-level BPE (NFC, pretokenizer, merges)
+            ├── transformer.ex  # Qwen3 dense forward pass (Nx.Defn)
+            └── model.ex        # embed / rerank over transformer + tokenizer
 ```
 
 `agent_core` and `agent_tui` own supervised `Store` GenServers (named ETS
@@ -204,6 +215,46 @@ It is a thin composition: an `{:hstack, ...}` of the chat column and a
 (`Scroll[transcript]` + loader + palette + composer) whose entries'
 visibility is driven by ref flags, plus an `Agent.subscribe` handler that
 appends components to the transcript container.
+
+## qwen
+
+The `qwen` app runs Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B fully
+locally (no Python, no network at inference time) on Apple Silicon
+through Emily, the Elixir bindings for MLX:
+
+```elixir
+alias Qwen.Model
+
+m = Model.load_embedding()
+v = Model.embed(m, "What is the capital of France?", instruct: "Given a web search query, retrieve relevant passages that answer the query")
+# => 1024 floats, L2-normalized (last-token pooling)
+
+r = Model.load_reranker()
+Model.rerank(r, "What is the capital of France?", "The capital of France is Paris.")
+# => 0.99984 (P(relevant), sigmoid of yes/no logits)
+Model.rerank_batch(r, query, documents)
+```
+
+- **`Qwen.Hub`** speaks the standard `huggingface_hub` cache layout
+  (`HF_HUB_CACHE`/`HF_HOME`/`XDG_CACHE_HOME`, `refs`/`blobs`/`snapshots`,
+  sha256-addressed blobs, symlinked snapshots), so a cache warmed by any
+  other HF stack is reused as-is; `ensure!/2` downloads only missing
+  files.
+- **`Qwen.Tokenizer`** is a faithful port of pi's byte-level BPE: NFC
+  normalization (stdlib `String.normalize/2`), the GPT-2-style
+  pretokenizer, ranked merges, and added-token splitting. It passes the
+  same 45-case reference suite as the OCaml original.
+- **`Qwen.Transformer`** is the Qwen3 dense forward pass (GQA attention
+  with q/k RMSNorm, RoPE, SwiGLU MLP) as a single `Nx.Defn` graph.
+  Weights default to `Emily.Backend` (MLX); pass `backend:
+  Nx.BinaryBackend` to run on CPU. The layer loop runs at trace time via
+  `deftransform` (bare lists are not valid `defn` inputs, so layers
+  travel as an index-keyed map).
+- **`Qwen.Model`** composes them: `embed/embed_batch` (last-token pool +
+  L2 norm, `Instruct: ...\nQuery:` prefixing) and `rerank/rerank_batch`
+  (official reranker prompt, sigmoid over the `yes`/`no` logits). Note
+  the OCaml original's reranker suffix constant was corrupted on disk;
+  this port uses the official Qwen3-Reranker suffix.
 
 ## The mental model
 
