@@ -1,0 +1,8 @@
+{application, baymax, [
+    {description, "Baymax smart personal agent TUI"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, inets, ssl, agent_core, agent_llm, agent_tui]},
+    {env, []},
+    {modules, []}
+]}.

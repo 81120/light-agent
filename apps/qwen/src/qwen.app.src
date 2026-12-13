@@ -1,0 +1,8 @@
+{application, qwen, [
+    {description, "Local Qwen3 embedding and reranking via external inference port"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, inets, ssl]},
+    {env, []},
+    {modules, []}
+]}.

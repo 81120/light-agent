@@ -1,6 +1,6 @@
-# pi (Elixir)
+# pi (Erlang)
 
-An Elixir port
+A native Erlang/OTP 29 port
 [`@earendil-works/pi-agent-core`](https://github.com/earendil-works/pi/tree/main/packages/agent):
 an agent runtime + TUI.
 
@@ -18,12 +18,12 @@ It is a small, readable agent runtime rather than a full product:
 - an OpenAI-compatible streaming provider
 - filesystem/shell tools (`read_file`, `write_file`, `bash`)
 - local Qwen3 embedding/reranking (`qwen`): Qwen3-Embedding-0.6B and
-  Qwen3-Reranker-0.6B on Apple Silicon via Emily (MLX), with Hugging
-  Face Hub cache reuse and on-demand download
-- 146 tests: 13 agent-runtime, 79 TUI, 4 agent_llm, 10 baymax, and 40
-  qwen tests
-- idiomatic Elixir on the BEAM; `jason` (JSON) and `req` (HTTP) are the
-  only dependencies outside the `qwen` app (which adds `nx`/`emily`)
+  Qwen3-Reranker-0.6B through an external MLX inference helper port,
+  with Hugging Face Hub cache reuse and on-demand download
+- 59 eunit tests: 13 agent-runtime, 15 TUI, 4 agent_llm, 10 baymax, and
+  17 qwen tests
+- pure Erlang/OTP; the runtime uses only OTP standard libraries
+  (built-in `json`, `inets`/`httpc`, `gen_server`, `ssl`)
 
 ## Quick start
 
@@ -44,18 +44,24 @@ TAVILY_API_KEY=tvly-...
 (`OPENAI_API_KEY`, `PI_MODEL` and `OPENAI_BASE_URL` are also accepted.)
 
 ```sh
-mix compile
-mix test
-mix format          # line_length 80; must be clean
-mix baymax          # full-screen personal agent chat (needs a TTY)
+rebar3 compile
+rebar3 eunit
+rebar3 fmt          # erlfmt, print width 80
+rebar3 shell        # then: baymax_app:run()  (needs a TTY)
+# or build the escript:
+rebar3 escriptize && _build/default/bin/baymax
 ```
+
+The local Qwen models require an external inference helper (MLX/ONNX)
+exposed via `QWEN_INFERENCE_HELPER`; without it the embedding/reranking
+API raises `{qwen_port, no_helper}` and integration tests skip.
 
 ## Project layout
 
 ```
 .
-├── mix.exs               # umbrella: five apps under apps/
-├── config/config.exs     # shared config (logger filter for the fd-0 port)
+├── rebar.config          # rebar3 umbrella: five apps under apps/
+├── config/sys.config     # runtime config
 └── apps/
     ├── agent_core/       # fundamental agent building blocks
     │   └── lib/agent_core/

@@ -45,19 +45,43 @@ qwen/         local Qwen3 embedding + reranking: Qwen.Hub (Hugging Face
 ## Commands
 
 ```sh
-mix compile            # compile the whole umbrella
-mix test               # all suites (agent + agent_tui + baymax + qwen)
-mix format             # MUST be clean before finishing
-mix baymax             # the app (needs a TTY)
+rebar3 compile         # compile the whole umbrella
+rebar3 eunit           # all suites (agent + agent_tui + baymax + qwen)
+rebar3 fmt -w          # erlfmt, print width 80; MUST be clean
+rebar3 fmt --check     # verify formatting before finishing
+rebar3 shell           # then: baymax_app:run()  (needs a TTY)
+rebar3 escriptize      # build _build/default/bin/baymax
 ```
 
-During work on a single app, compile and test from that app's directory
-(`cd apps/agent_core && mix test`) to avoid `_build` races with sibling
-work; from the umbrella root, `mix` recurses into all apps.
+The project is a pure Erlang/OTP 29 rebar3 umbrella; there is no Mix or
+Elixir. Tests are eunit modules under `apps/*/test/*.erl`.
 
-`mix format` uses the root `.formatter.exs` (and the per-app
-`apps/*/.formatter.exs`), all configured with `line_length: 80` — the
-max length of each line is 80. Never hand-format; run `mix format`.
+Formatting uses `erlfmt` configured in `rebar.config` with print width
+80. Never hand-format; run `rebar3 fmt -w`.
+
+## Erlang project (rebar3)
+
+The project is a native Erlang/OTP 29 umbrella built with rebar3.
+
+- Modules live in `apps/<app>/src/*.erl`; tests in `apps/<app>/test/*.erl`.
+- Module names are `pi_*` (agent_core/agent_llm/agent_tui), `baymax_*`
+  (baymax), and `qwen_*` (qwen), e.g. `pi_agent`, `pi_loop`, `pi_openai`,
+  `pi_schema`.
+- Value types are plain maps: messages carry `type => system|user|assistant|
+  tool_result|custom`; tools, models, usage, and LLM contexts are maps with
+  atom keys (`pi_message`, `pi_tool`, `pi_model`, `pi_usage`,
+  `pi_llm_context`).
+- Runtime uses OTP standard libraries only: built-in `json` (OTP 27+),
+  `inets`/`httpc` + `ssl`, `gen_server`/`supervisor`, `atomics`.
+- `pi_core_sup` is a dynamic supervisor whose children are started with
+  `pi_task:start_link/1`; `pi_core_app` is the `agent_core` application
+  callback. The HTTP clients add OTP lib paths that may be missing from the
+  code path (needed for `httpc`'s `http_util`) before issuing a request.
+- `qwen` inference is delegated to an external helper process exposed via
+  `QWEN_INFERENCE_HELPER` (length-prefixed JSON over a port); the Erlang side
+  is `qwen_port`/`qwen_model`.
+- Do not use `send/2` (not a BIF): use `erlang:send/2` or `!`. Erlang function
+  names cannot contain `?`; use `aborted/1`, `streaming/1`, `partial_emitted/0`.
 
 ## Style: idiomatic Elixir
 
@@ -88,22 +112,18 @@ max length of each line is 80. Never hand-format; run `mix format`.
   except that `duration_ms` holds real milliseconds (integer), fixing
   the OCaml originals' quirk of storing seconds there.
 - Use the latest language features to simplify the code: target the
-  installed Elixir/OTP (`~> 1.15` is the floor, but prefer what the
-  toolchain supports — e.g. `dot`-format structs, `is_struct/2`,
-  `then/2`, `String` grapheme/slice APIs) instead of writing
+  installed Erlang/OTP 29 (maps, `lists`/`string`/`unicode` APIs, the
+  built-in `json` module, `atomics`, `gen_server`) instead of writing
   compatibility shims or older idioms.
-- Use the latest version of dependencies: keep `jason`, `req` (and any
-  future dep) on their newest stable majors; when touching a `mix.exs`,
-  run `mix deps.update <dep>` / `mix deps.update --all` and fix any
-  deprecations rather than pinning old versions.
+- Keep the build-tool plugins (`erlfmt`, `rebar3_lint`) on current
+  versions in `rebar.config`; the runtime has no third-party deps.
 
 ## Verification gate
 
 - Every change must leave all checks green: after each update run
-  `mix compile --warnings-as-errors`, `mix format --check-formatted`,
-  and `mix test` (per-app while iterating, umbrella-wide before
-  finishing) — never leave a red build behind; fix failures in the same
-  change.
+  `rebar3 compile` (`warnings_as_errors`), `rebar3 fmt --check`, and
+  `rebar3 eunit` — never leave a red build behind; fix failures in the
+  same change.
 
 ## Concurrency and IO: BEAM
 
@@ -223,15 +243,15 @@ max length of each line is 80. Never hand-format; run `mix format`.
   against lists of strings; assert on rendered lines or
   `AgentTui.Utils.visible_width`, never on raw composited alt-screen
   output (it contains ANSI resets).
-- qwen tests are hermetic (tiny in-memory models on
-  `Nx.BinaryBackend`); the real-model integration tests run only when
-  the Qwen snapshots are already in the HF cache (`Hub.locate/2` guard,
-  silent skip otherwise) and never download.
+- qwen tests are hermetic (raw binary fixtures); the real-model
+  integration tests run only when the Qwen snapshots are already in the
+  HF cache (`qwen_hub:locate/2` guard, silent skip otherwise) and the
+  external inference helper is configured; they never download.
 - Every new layout node, component, or `Agent` feature needs a test in
-  the matching suite; run `mix test` before finishing.
+  the matching suite; run `rebar3 eunit` before finishing.
 - When updating code, keep everything around it consistent in the same
-  change: verify the affected behavior still works (`mix compile` /
-  `mix test`), fix anything the change broke, and update the related
+  change: verify the affected behavior still works (`rebar3 compile` /
+  `rebar3 eunit`), fix anything the change broke, and update the related
   documentation (README, help text) so it never describes stale
   behavior.
 

@@ -1,0 +1,9 @@
+{application, agent_core, [
+    {description, "Agent runtime core: messages, tools, loop, agent"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto]},
+    {env, []},
+    {modules, []},
+    {mod, {pi_core_app, []}}
+]}.
