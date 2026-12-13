@@ -1,8 +1,8 @@
 # pi (Erlang)
 
 A native Erlang/OTP port of
-[`@earendil-works/pi-agent-core`](https://github.com/earendil-works/pi/tree/main/packages/agent),
-originally ported to OCaml and then to Elixir: an agent runtime + TUI.
+[`@earendil-works/pi-agent-core`](https://github.com/earendil-works/pi/tree/main/packages/agent):
+an agent runtime + TUI.
 
 It is a small, readable agent runtime rather than a full product:
 
@@ -267,10 +267,11 @@ qwen_model:rerank_batch(R, Query, Documents).
   sha256-addressed blobs, symlinked snapshots), so a cache warmed by any
   other HF stack is reused as-is; `ensure/2` downloads only missing
   files, `ensure_bang/2` raises.
-- **`qwen_tokenizer`** is a faithful port of pi's byte-level BPE: NFC
+- **`qwen_tokenizer`** is a byte-level BPE implementation: NFC
   normalization, the GPT-2-style pretokenizer, ranked merges, and
-  added-token splitting. It passes the same 45-case reference suite as
-  the OCaml original (skipped when the snapshot is not cached).
+  added-token splitting. It passes the 45-case reference suite in
+  `apps/qwen/test/tokenizer_reference.json` (skipped when the snapshot
+  is not cached).
 - **`qwen_safetensors`** parses the header and loads raw tensor binaries.
 - **`qwen_port`** speaks length-prefixed JSON (`{packet, 4}`) to the
   executable named by `QWEN_INFERENCE_HELPER`; without it,
@@ -278,9 +279,7 @@ qwen_model:rerank_batch(R, Query, Documents).
 - **`qwen_model`** composes them: `embed/2,3` and `embed_batch/2`
   (last-token pool + L2 norm, `Instruct: ...\nQuery:` prefixing) and
   `rerank/3`/`rerank_batch/3` (official reranker prompt, sigmoid over
-  the `yes`/`no` logits). Note the OCaml original's reranker suffix
-  constant was corrupted on disk; this port uses the official
-  Qwen3-Reranker suffix.
+  the `yes`/`no` logits, using the official Qwen3-Reranker suffix).
 
 ## The mental model
 
@@ -304,58 +303,39 @@ The port keeps pi's two most important boundaries:
    steering/follow-up queues; `prompt/2`/`continue/1` are async and
    `prompt_sync/2`/`continue_sync/1` block until the run finishes.
 
-### OCaml → Erlang mapping
-
-| OCaml                     | this project                                     |
-| ------------------------- | ------------------------------------------------ |
-| `Types.message` variant   | maps from `pi_message`                           |
-| `Types.assistant_message` | `#{type => assistant, content, stop_reason, ...}`|
-| `Types.tool`              | map from `pi_tool:build/4,5`                     |
-| `Types.stream_fn`         | `fun(Model, Context, Options, Emit)`             |
-| `Types.agent_event`       | tagged tuples (`{text_delta, Idx, Delta, Partial}`) |
-| `Agent.run_agent_loop`    | `pi_loop:run/6` (in a supervised process)        |
-| `class Agent`             | `pi_agent` GenServer                             |
-| `Types.abort`             | `pi_signal` (cooperative flag on `:atomics`)     |
-| `Eio.Fiber.all` for tools | `pi_core_sup` dynamic supervisor / `spawn`       |
-| `'a ref`                  | unnecessary — GenServer state, process mailboxes |
-| objects (`#method`)       | modules + `#{id, module, tui}` dispatch          |
-| `uuseg` / `uucp`          | `pi_utils:graphemes/1` / `pi_width`              |
-
 ## A minimal agent
 
 ```erlang
-Model = pi_model:new([
-    {model_id, <<"gpt-4.1-mini">>},
-    {model_name, <<"GPT-4.1 mini">>},
-    {provider, <<"openai">>},
-    {api, <<"openai">>},
-    {base_url, <<"https://api.openai.com/v1">>},
-    {context_window, 128000},
-    {max_tokens, 16384}
-]),
-StreamFn = pi_openai:create().
-
-{ok, Agent} = pi_agent:start_link([
-    {system_prompt, <<"You are a concise coding agent.">>},
-    {model, Model},
-    {tools, pi_builtin_tools:create()},
-    {stream_fn, StreamFn}
-]),
-
-Unsubscribe = pi_agent:subscribe(Agent, fun
-    ({message_update, _Msg, {text_delta, _Idx, Delta, _Partial}}) ->
-        io:put_chars(Delta);
-    ({tool_execution_start, _Id, Name, Args}) ->
-        io:format("\n[tool] ~s ~p~n", [Name, Args]);
-    ({message_end, #{type := assistant}}) ->
-        io:put_chars("\n");
-    (_Event) ->
-        ok
-end),
-
-pi_agent:prompt(Agent, <<"List the files in this directory.">>),
-%% or, blocking until the run finishes:
-%% pi_agent:prompt_sync(Agent, <<"List the files in this directory.">>).
+start_agent() ->
+    Model = pi_model:new([
+        {model_id, <<"gpt-4.1-mini">>},
+        {model_name, <<"GPT-4.1 mini">>},
+        {provider, <<"openai">>},
+        {api, <<"openai">>},
+        {base_url, <<"https://api.openai.com/v1">>},
+        {context_window, 128000},
+        {max_tokens, 16384}
+    ]),
+    {ok, Agent} = pi_agent:start_link([
+        {system_prompt, <<"You are a concise coding agent.">>},
+        {model, Model},
+        {tools, pi_builtin_tools:create()},
+        {stream_fn, pi_openai:create()}
+    ]),
+    _Unsubscribe = pi_agent:subscribe(Agent, fun
+        ({message_update, _Msg, {text_delta, _Idx, Delta, _Partial}}) ->
+            io:put_chars(Delta);
+        ({tool_execution_start, _Id, Name, Args}) ->
+            io:format("\n[tool] ~s ~p~n", [Name, Args]);
+        ({message_end, #{type := assistant}}) ->
+            io:put_chars("\n");
+        (_Event) ->
+            ok
+    end),
+    pi_agent:prompt(Agent, <<"List the files in this directory.">>),
+    %% or, blocking until the run finishes:
+    %% pi_agent:prompt_sync(Agent, <<"List the files in this directory.">>)
+    Agent.
 ```
 
 Prompting again while a run is still in flight raises
@@ -531,9 +511,8 @@ These are deliberate scope choices, not accidents:
 - **Costs are not computed.** Token usage is tracked; `cost_usd` is zero.
 - **No MCP, codemode, proxy, session persistence, or retries yet.** Those
   are natural next modules.
-- **The historical quirk is fixed**: `duration_ms` fields hold real
-  milliseconds (integer), unlike the OCaml/TS originals which stored
-  seconds there.
+- **`duration_ms` holds real milliseconds** (integer) everywhere it
+  appears in events and tool results.
 
 The agent loop runs in a process spawned (under `pi_core_sup`) by
 `pi_agent:prompt/2`/`continue/1`; the `*_sync` variants block until the

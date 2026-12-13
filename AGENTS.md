@@ -1,7 +1,7 @@
 # AGENTS.md — project conventions for pi (baymax)
 
-A native Erlang/OTP port of the OCaml `pi` project (itself a port of
-`@earendil-works/pi-agent-core`): agent runtime + TUI, and the `baymax`
+A native Erlang/OTP port of
+`@earendil-works/pi-agent-core`: agent runtime + TUI, and the `baymax`
 app — a smart personal agent. Follow these rules in every change.
 
 ## Apps
@@ -54,10 +54,9 @@ rebar3 shell           # then: baymax_app:run()  (needs a TTY)
 rebar3 escriptize      # build _build/default/bin/baymax
 ```
 
-The project is a pure Erlang/OTP 29 rebar3 umbrella; there is no Mix or
-Elixir. Tests are eunit modules under `apps/*/test/*.erl`. Formatting
-uses `erlfmt` configured in `rebar.config` with print width 80 — never
-hand-format.
+The project is a pure Erlang/OTP 29 rebar3 umbrella. Tests are eunit
+modules under `apps/*/test/*.erl`. Formatting uses `erlfmt` configured
+in `rebar.config` with print width 80 — never hand-format.
 
 ## Erlang project (rebar3)
 
@@ -117,11 +116,10 @@ consistency when editing them.
   shapes in `-type`/`-export_type` alongside the module. `warnings_as_errors`
   is on: unused variables/imports/functions fail the build — prefix
   deliberate unused bindings with `_`.
-- OCaml variants are tagged tuples (`{text_delta, Idx, Delta, Partial}`)
-  and message maps; keep field names identical to the OCaml ones
-  (`tool_call_id`, `duration_ms`, ...) — except that `duration_ms` holds
-  real milliseconds (integer), fixing the OCaml originals' quirk of
-  storing seconds there.
+- Agent events are tagged tuples (`{text_delta, Idx, Delta, Partial}`)
+  and messages are maps; keep field names stable across the project
+  (`tool_call_id`, `duration_ms`, ...) — `duration_ms` always holds real
+  milliseconds (integer).
 - Use the latest language features to simplify the code: target the
   installed Erlang/OTP 29 (maps, `lists`/`string`/`unicode` APIs, the
   built-in `json` module, `atomics`, `gen_server`) instead of writing
@@ -225,9 +223,9 @@ consistency when editing them.
   + symlinked snapshots. Tests never download: use `qwen_hub:locate/2`
   (read-only) and skip silently when the snapshot is absent;
   `qwen_hub:ensure/2`/`ensure_bang/2` are for runtime code only.
-- The OCaml `model.ml` `reranker_suffix` constant is corrupted on
-  disk; this port uses the official Qwen3-Reranker suffix
-  (`<|im_start|>think\n\n<|im_start|>assistant\n\n` tail).
+- Use the official Qwen3-Reranker suffix
+  (`<|im_start|>think\n\n<|im_start|>assistant\n\n` tail) in
+  `qwen_model`; do not change it.
 - Tokenizer changes must keep the 45-case reference suite
   (`apps/qwen/test/tokenizer_reference.json`) passing when the snapshot
   is cached.
@@ -237,7 +235,7 @@ consistency when editing them.
 - eunit suites live in `apps/agent_core/test`, `apps/agent_tui/test`,
   `apps/agent_llm/test`, `apps/baymax/test`, and `apps/qwen/test`
   (hub, safetensors, tokenizer + 45-case reference suite, model).
-  60 tests total, ported from the OCaml/Elixir suites.
+  60 tests total.
 - Agent tests use the `pi_scripted` provider (deterministic `stream_fn`)
   — never hit the network in tests.
 - TUI tests use `pi_virtual_terminal` / component `render` against lists
@@ -258,8 +256,7 @@ consistency when editing them.
 ## Things that are deliberately out of scope
 
 No MCP, no session persistence, no retries/backoff, no Anthropic
-provider, no context compaction yet (see README "Next steps"). The
-`duckdb_native` package and the Nx/Emily transformer from the OCaml and
-Elixir trees were deliberately not ported (`qwen` uses the external
-helper instead). If a task touches one of those, confirm scope before
-building it.
+provider, no context compaction yet (see README "Next steps"). A native
+in-BEAM model implementation was deliberately avoided (`qwen` uses the
+external inference helper instead). If a task touches one of those,
+confirm scope before building it.
