@@ -142,12 +142,12 @@ layout_text(S, ContentWidth) ->
                                         ]
                                     end,
                                     Acc,
-                                    pi_utils:index1(Chunks)
+                                    index1(Chunks)
                                 )
                         end
                     end,
                     [],
-                    pi_utils:index1(maps:get(lines, S))
+                    index1(maps:get(lines, S))
                 )
             )
     end.
@@ -233,7 +233,7 @@ do_render(S, Width, Env) ->
     ScrollOffset = max(0, min(ScrollOffset0, MaxScrollOffset)),
     VisibleLines = [
         LL
-     || {LL, I} <- pi_utils:index1(LayoutLines),
+     || {LL, I} <- index1(LayoutLines),
         I >= ScrollOffset,
         I < ScrollOffset + MaxVisibleLines
     ],
@@ -371,3 +371,11 @@ find_index(Pred, [H | T]) ->
                 N -> N + 1
             end
     end.
+
+index1(List) ->
+    index1(List, 0, []).
+
+index1([], _I, Acc) ->
+    lists:reverse(Acc);
+index1([H | T], I, Acc) ->
+    index1(T, I + 1, [{H, I} | Acc]).

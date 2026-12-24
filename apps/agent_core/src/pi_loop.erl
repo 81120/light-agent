@@ -15,19 +15,25 @@
     [pi_message:message()]
 ) ->
     [pi_message:message()].
--spec partial(loop_event()) -> pi_message:message() | nil.
+-spec partial(term()) -> map() | nil.
 
-partial({assistant_start, Message}) -> Message;
-partial({text_start, _Index, Partial}) -> Partial;
-partial({text_delta, _Index, _Delta, Partial}) -> Partial;
-partial({text_end, _Index, _Content, Partial}) -> Partial;
-partial({thinking_start, _Index, Partial}) -> Partial;
-partial({thinking_delta, _Index, _Delta, Partial}) -> Partial;
-partial({thinking_end, _Index, _Content, Partial}) -> Partial;
-partial({toolcall_start, _Index, Partial}) -> Partial;
-partial({toolcall_delta, _Index, _Delta, Partial}) -> Partial;
-partial({toolcall_end, _Index, _ToolCall, Partial}) -> Partial;
-partial(_Event) -> nil.
+partial({assistant_start, Message}) when is_map(Message) -> Message;
+partial({text_start, _Index, Partial}) when is_map(Partial) -> Partial;
+partial({text_delta, _Index, _Delta, Partial}) when is_map(Partial) -> Partial;
+partial({text_end, _Index, _Content, Partial}) when is_map(Partial) ->
+    Partial;
+partial({thinking_start, _Index, Partial}) when is_map(Partial) -> Partial;
+partial({thinking_delta, _Index, _Delta, Partial}) when is_map(Partial) ->
+    Partial;
+partial({thinking_end, _Index, _Content, Partial}) when is_map(Partial) ->
+    Partial;
+partial({toolcall_start, _Index, Partial}) when is_map(Partial) -> Partial;
+partial({toolcall_delta, _Index, _Delta, Partial}) when is_map(Partial) ->
+    Partial;
+partial({toolcall_end, _Index, _ToolCall, Partial}) when is_map(Partial) ->
+    Partial;
+partial(_Event) ->
+    nil.
 
 run(Config, Agent, Context, Signal, Emit, Prompts) ->
     State0 =

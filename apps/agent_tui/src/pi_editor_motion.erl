@@ -187,9 +187,17 @@ build_visual_line_map(S, Width) ->
                 end
             end,
             [],
-            pi_utils:index1(Lines)
+            index1(Lines)
         )
     ).
+
+index1(List) ->
+    index1(List, 0, []).
+
+index1([], _I, Acc) ->
+    lists:reverse(Acc);
+index1([H | T], I, Acc) ->
+    index1(T, I + 1, [{H, I} | Acc]).
 
 find_visual_line_at(VisualLines, Line, Col) ->
     Result = length(VisualLines) - 1,

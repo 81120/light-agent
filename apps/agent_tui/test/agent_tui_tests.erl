@@ -5,6 +5,9 @@
 
 id(X) -> X.
 
+env() ->
+    pi_env:make(24, 80, #{}).
+
 tui() ->
     {ok, Vt} = pi_virtual_terminal:start_link(80, 24),
     {ok, Tui} = pi_tui:start_link(Vt),
@@ -101,10 +104,11 @@ keys_parse_test() ->
     ?assertEqual(<<"ctrl+c">>, pi_keys:parse_key(<<3>>)),
     ?assertEqual(<<"up">>, pi_keys:parse_key(<<"\e[A">>)),
     ?assertEqual(nil, pi_keys:parse_key(<<>>)),
-    Parsed = pi_keys:parse_key_id(<<"ctrl+shift+a">>),
-    ?assertEqual(<<"a">>, maps:get(pk_key, Parsed)),
-    ?assert(maps:get(pk_ctrl, Parsed)),
-    ?assert(maps:get(pk_shift, Parsed)),
+    #{pk_key := Key, pk_ctrl := Ctrl, pk_shift := Shift} =
+        pi_keys:parse_key_id(<<"ctrl+shift+a">>),
+    ?assertEqual(<<"a">>, Key),
+    ?assert(Ctrl),
+    ?assert(Shift),
     ?assertEqual(nil, pi_keys:parse_key_id(<<>>)).
 
 stdin_buffer_test() ->
@@ -203,22 +207,22 @@ components_test() ->
 
 input_test() ->
     S0 = pi_input:init([]),
-    S1 = pi_input:handle_input(S0, <<"abc">>, #{}),
+    S1 = pi_input:handle_input(S0, <<"abc">>, env()),
     ?assertEqual(<<"abc">>, maps:get(value, S1)),
-    S2 = pi_input:handle_input(S1, <<127>>, #{}),
+    S2 = pi_input:handle_input(S1, <<127>>, env()),
     ?assertEqual(<<"ab">>, maps:get(value, S2)),
-    S3 = pi_input:handle_input(S2, <<"X">>, #{}),
+    S3 = pi_input:handle_input(S2, <<"X">>, env()),
     ?assertEqual(<<"abX">>, maps:get(value, S3)).
 
 editor_test() ->
     Theme = #{border_color => fun id/1},
     S0 = pi_editor:init([{theme, Theme}]),
     S1 = pi_editor:set_text_state(S0, <<"abc">>),
-    S2 = pi_editor:handle_input(S1, <<"d">>, #{rows => 24}),
+    S2 = pi_editor:handle_input(S1, <<"d">>, env()),
     ?assertEqual(<<"abcd">>, pi_editor:get_text_state(S2)),
-    S3 = pi_editor:handle_input(S2, <<127>>, #{rows => 24}),
+    S3 = pi_editor:handle_input(S2, <<127>>, env()),
     ?assertEqual(<<"abc">>, pi_editor:get_text_state(S3)),
-    S4 = pi_editor:handle_input(S3, <<"\n">>, #{rows => 24}),
+    S4 = pi_editor:handle_input(S3, <<"\n">>, env()),
     ?assertEqual(<<"abc\n">>, pi_editor:get_text_state(S4)).
 
 alt_screen_mouse_test() ->
@@ -236,8 +240,9 @@ alt_screen_mouse_test() ->
 alt_screen_state_test() ->
     {ok, Vt} = pi_virtual_terminal:start_link(80, 24),
     {ok, Tui} = pi_tui:start_link(Vt, [{module, pi_tui_alt_screen}]),
+    Leaf = pi_spacer:new(Tui, []),
     ok = pi_tui_alt_screen:set_default_style(Tui, <<"\e[38;2;1;2;3m">>),
-    ok = pi_tui_alt_screen:set_layout_tree(Tui, {leaf, spacer}),
+    ok = pi_tui_alt_screen:set_layout_tree(Tui, {leaf, Leaf}),
     ok = pi_tui_alt_screen:set_scroll_keys_enabled(Tui, false),
     #state{
         default_style = Style,
@@ -245,5 +250,5 @@ alt_screen_state_test() ->
         scroll_keys_enabled = Keys
     } = pi_tui:state(Tui),
     ?assertEqual(<<"\e[38;2;1;2;3m">>, Style),
-    ?assertEqual({leaf, spacer}, Tree),
+    ?assertEqual({leaf, Leaf}, Tree),
     ?assertEqual(false, Keys).

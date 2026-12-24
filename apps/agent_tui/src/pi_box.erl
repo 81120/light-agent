@@ -169,18 +169,10 @@ render(State, Width, Env) ->
 
 render_child_lines(Env, Children, Width, Previous) ->
     Parts = [pi_env:render_component(Env, Child, Width) || Child <- Children],
-    Unchanged =
-        case Previous of
-            #{width := PWidth, children := PrevChildren, parts := PrevParts} ->
-                PWidth =:= Width andalso PrevChildren =:= Children andalso
-                    PrevParts =:= Parts;
-            _ ->
-                false
-        end,
-    case Unchanged of
-        true ->
-            Previous;
-        false ->
+    case Previous of
+        #{width := Width, children := Children, parts := Parts} = Prev ->
+            Prev;
+        _ ->
             #{
                 width => Width,
                 children => Children,

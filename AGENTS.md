@@ -50,13 +50,17 @@ rebar3 compile         # compile the whole umbrella
 rebar3 eunit           # all suites (agent + agent_tui + baymax + qwen)
 rebar3 fmt -w          # erlfmt, print width 80; MUST be clean
 rebar3 fmt --check     # verify formatting before finishing
+rebar3 lint            # Elvis: naming, complexity, structure, best practices
+elp eqwalize-all --no-connect  # eqWAlizer static type check
 rebar3 shell           # then: baymax_app:run()  (needs a TTY)
 rebar3 escriptize      # build _build/default/bin/baymax
 ```
 
 The project is a pure Erlang/OTP 29 rebar3 umbrella. Tests are eunit
-modules under `apps/*/test/*.erl`. Formatting uses `erlfmt` configured
-in `rebar.config` with print width 80 — never hand-format.
+modules under `apps/*/test/*.erl`. Formatting is owned exclusively by
+`erlfmt` configured in `rebar.config` with print width 80 — never
+hand-format. Elvis does not duplicate formatting rules; it focuses on
+naming, complexity, code structure, and best practices.
 
 ## Erlang project (rebar3)
 

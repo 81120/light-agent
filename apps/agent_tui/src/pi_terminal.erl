@@ -28,6 +28,20 @@
 -type terminal() :: pid().
 -type input_callback() :: fun((binary()) -> any()).
 -type resize_callback() :: fun(() -> any()).
+-type call_request() ::
+    {terminal_start, input_callback(), resize_callback()}
+    | terminal_stop
+    | {terminal_write, iodata()}
+    | terminal_columns
+    | terminal_rows
+    | terminal_kitty_protocol_active
+    | {terminal_set_progress, boolean()}.
+-type info_message() ::
+    {port(), {data, binary()}}
+    | flush_check
+    | keepalive
+    | sigwinch
+    | {'EXIT', term(), term()}.
 -record #state{
     running = false :: boolean(),
     on_input = nil :: input_callback() | nil,
@@ -64,9 +78,10 @@
 -spec set_progress(terminal(), boolean()) -> ok.
 -spec resolve_escape_timeout_ms() -> pos_integer().
 -spec init([]) -> {ok, state()}.
--spec handle_call(term(), {pid(), term()}, state()) -> {reply, term(), state()}.
+-spec handle_call(call_request(), {pid(), term()}, state()) ->
+    {reply, term(), state()}.
 -spec handle_cast(term(), state()) -> {noreply, state()}.
--spec handle_info(term(), state()) -> {noreply, state()}.
+-spec handle_info(info_message(), state()) -> {noreply, state()}.
 
 -define(SSH_ESCAPE_TIMEOUT_MS, 100).
 -define(PROGRESS_ACTIVE, <<"\e]9;4;3", 7>>).
@@ -204,13 +219,18 @@ handle_call({terminal_set_progress, false}, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({Port, {data, Data}}, #state{port = Port} = State) ->
-    Buffer = pi_stdin_buffer:process(State#state.buffer, Data),
-    FlushTimer = reschedule_flush(State, Buffer),
-    {noreply, State#state{buffer = Buffer, flush_timer = FlushTimer}};
-handle_info(flush_check, State) ->
-    Buffer = pi_stdin_buffer:flush(State#state.buffer),
-    {noreply, State#state{buffer = Buffer, flush_timer = nil}};
+handle_info(
+    {Port, {data, Data}},
+    #state{port = Port, buffer = Buffer} = State
+) when is_map(Buffer) ->
+    Buffer1 = pi_stdin_buffer:process(Buffer, Data),
+    FlushTimer = reschedule_flush(State, Buffer1),
+    {noreply, State#state{buffer = Buffer1, flush_timer = FlushTimer}};
+handle_info(flush_check, #state{buffer = Buffer} = State) when
+    is_map(Buffer)
+->
+    Buffer1 = pi_stdin_buffer:flush(Buffer),
+    {noreply, State#state{buffer = Buffer1, flush_timer = nil}};
 handle_info(keepalive, State) ->
     case State#state.progress_active of
         true -> do_write(?PROGRESS_ACTIVE);

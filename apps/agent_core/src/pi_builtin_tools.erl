@@ -3,7 +3,7 @@
 -export([create/0, create/1]).
 
 -spec create() -> [pi_tool:tool()].
--spec create(nil | file:filename()) -> [pi_tool:tool()].
+-spec create(nil | binary()) -> [pi_tool:tool()].
 
 create() ->
     create(nil).

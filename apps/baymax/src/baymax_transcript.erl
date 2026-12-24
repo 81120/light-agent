@@ -13,6 +13,33 @@
     handle_event/2
 ]).
 
+-export_type([event/0]).
+
+-type delta_event() ::
+    {assistant_start, term()}
+    | {assistant_done, term(), term()}
+    | {assistant_error, term(), term()}
+    | {text_start, term(), term()}
+    | {text_delta, term(), binary(), term()}
+    | {text_end, term(), term(), term()}
+    | {thinking_start, term(), term()}
+    | {thinking_delta, term(), binary(), term()}
+    | {thinking_end, term(), term(), term()}
+    | {toolcall_start, term(), term()}
+    | {toolcall_delta, term(), term(), term()}
+    | {toolcall_end, term(), term(), term()}.
+-type event() ::
+    agent_start
+    | turn_start
+    | {turn_end, pi_message:message(), [pi_message:message()]}
+    | {agent_end, [pi_message:message()]}
+    | {message_start, pi_message:message()}
+    | {message_update, pi_message:message(), delta_event()}
+    | {message_end, pi_message:message()}
+    | {tool_execution_start, binary(), binary(), map()}
+    | {tool_execution_end, binary(), binary(), term(), boolean(),
+        non_neg_integer() | nil}.
+
 -spec new(pi_tui:tui(), pi_component:component()) -> map().
 -spec new(
     pi_tui:tui(),
@@ -27,7 +54,7 @@
 -spec add_error(map(), binary()) -> map().
 -spec add_aborted(map()) -> map().
 -spec reset_streaming(map()) -> map().
--spec handle_event(map(), term()) -> map().
+-spec handle_event(map(), event()) -> map().
 
 new(Tui, ScrollState) ->
     new(Tui, ScrollState, nil).
@@ -259,7 +286,7 @@ handle_event(T, {message_end, #{type := assistant} = Message}) ->
                 case maps:get(error_message, Message) of
                     nil ->
                         <<(<<"⚠ "/utf8>>)/binary, Label/binary>>;
-                    ErrorMessage ->
+                    ErrorMessage when is_binary(ErrorMessage) ->
                         <<(<<"⚠ "/utf8>>)/binary, ErrorMessage/binary>>
                 end,
             Red = baymax_fmt:red(Text),

@@ -49,6 +49,8 @@ TAVILY_API_KEY=tvly-...
 rebar3 compile
 rebar3 eunit
 rebar3 fmt -w         # erlfmt, print width 80
+rebar3 lint           # Elvis: naming, complexity, structure, best practices
+elp eqwalize-all --no-connect  # eqWAlizer static type check
 rebar3 shell          # then: baymax_app:run()  (needs a TTY)
 # or build the escript:
 rebar3 escriptize && _build/default/bin/baymax

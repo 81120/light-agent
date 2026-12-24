@@ -84,7 +84,13 @@ sse_parsing_test() ->
     ?assertEqual(10, maps:get(input_tokens, maps:get(usage, Final))),
     ?assertEqual(5, maps:get(output_tokens, maps:get(usage, Final))),
     ?assertEqual(15, maps:get(total_tokens, maps:get(usage, Final))),
-    [Call] = pi_message:tool_calls(maps:get(content, Final)),
+    #{content := Content0} = Final,
+    Content =
+        case Content0 of
+            ContentList when is_list(ContentList) -> ContentList;
+            _ -> erlang:error({unexpected_content, Final})
+        end,
+    [Call] = pi_message:tool_calls(Content),
     ?assertEqual(<<"echo">>, maps:get(name, Call)),
     ?assertEqual(
         <<"{\"text\":\"hi\"}">>,

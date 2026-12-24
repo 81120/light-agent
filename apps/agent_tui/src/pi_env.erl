@@ -26,7 +26,7 @@
     non_neg_integer(),
     #{integer() => {module(), map()}}
 ) -> env().
--spec component_state(env(), pi_component:component()) -> map() | nil.
+-spec component_state(env(), pi_component:component()) -> map().
 -spec has_component(env(), pi_component:component()) -> boolean().
 -spec update_component(
     env(),
@@ -52,7 +52,7 @@ component_state(Env, #{id := Id}) ->
         error ->
             case maps:find(Id, maps:get(components, Env)) of
                 {ok, {_Module, State}} -> State;
-                error -> nil
+                error -> erlang:error({unknown_component, Id})
             end
     end.
 

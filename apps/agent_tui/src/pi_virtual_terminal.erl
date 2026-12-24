@@ -11,6 +11,18 @@
 }.
 
 -type state() :: #state{}.
+-type call_request() ::
+    {terminal_start, fun((binary()) -> any()), fun(() -> any())}
+    | terminal_stop
+    | {terminal_write, iodata()}
+    | terminal_columns
+    | terminal_rows
+    | terminal_kitty_protocol_active
+    | {terminal_set_progress, boolean()}
+    | {inject_input, binary()}
+    | {resize, pos_integer(), pos_integer()}
+    | get_output
+    | clear_output.
 
 -export([
     start_link/0, start_link/1, start_link/2,
@@ -27,9 +39,9 @@
     clear_output/1
 ]).
 
--spec start_link() -> {ok, pid()}.
--spec start_link(pos_integer()) -> {ok, pid()}.
--spec start_link(pos_integer(), pos_integer()) -> {ok, pid()}.
+-spec start_link() -> gen_server:start_ret().
+-spec start_link(pos_integer()) -> gen_server:start_ret().
+-spec start_link(pos_integer(), pos_integer()) -> gen_server:start_ret().
 -spec start(pid(), fun((binary()) -> any()), fun(() -> any())) -> ok.
 -spec stop(pid()) -> ok.
 -spec write(pid(), iodata()) -> ok.
@@ -42,7 +54,8 @@
 -spec get_output(pid()) -> binary().
 -spec clear_output(pid()) -> ok.
 -spec init({pos_integer(), pos_integer()}) -> {ok, state()}.
--spec handle_call(term(), {pid(), term()}, state()) -> {reply, term(), state()}.
+-spec handle_call(call_request(), {pid(), term()}, state()) ->
+    {reply, term(), state()}.
 -spec handle_cast(term(), state()) -> {noreply, state()}.
 
 -export([init/1, handle_call/3, handle_cast/2]).

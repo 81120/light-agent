@@ -62,6 +62,38 @@
 -type state() :: #state{}.
 -type component() :: pi_component:component().
 -type env() :: pi_env:env().
+-type debug_callback() :: fun(() -> any()).
+-type input_listener() :: fun(
+    (binary()) -> consume | continue | {rewrite, binary()}
+).
+-type call_request() ::
+    {register_component, module(), map()}
+    | {component_state, integer()}
+    | {render_component, component(), integer()}
+    | {component_input, component(), binary()}
+    | tui_state
+    | {set_show_hardware_cursor, boolean()}
+    | {set_clear_on_shrink, boolean()}
+    | {set_focus, component() | nil}
+    | {set_on_debug, debug_callback() | nil}
+    | {module_call, term()}
+    | {add_input_listener, input_listener()}
+    | tui_start
+    | tui_stop
+    | render_now
+    | reset_render_state.
+-type cast_message() ::
+    {update_component, integer(), fun((map()) -> map())}
+    | {remove_input_listener, reference()}
+    | {fork_fiber, fun(() -> any())}.
+-type info_message() ::
+    {terminal_input, binary()}
+    | request_render
+    | maybe_render
+    | {start_interval, integer(), pos_integer()}
+    | {stop_interval, integer()}
+    | {interval_tick, integer()}
+    | invalidate.
 
 -spec cursor_marker() -> binary().
 -spec fake_cursor_start() -> binary().
@@ -97,12 +129,9 @@
 -spec set_clear_on_shrink(tui(), boolean()) -> ok.
 -spec get_focused_component(tui()) -> component() | nil.
 -spec set_focus(tui(), component() | nil) -> ok.
--spec set_on_debug(tui(), fun((any()) -> any()) | nil) -> ok.
+-spec set_on_debug(tui(), debug_callback() | nil) -> ok.
 -spec fork_fiber(tui(), fun(() -> any())) -> ok.
--spec add_input_listener(tui(), fun(
-    (binary()) -> consume | continue | {rewrite, binary()}
-)) ->
-    fun(() -> ok).
+-spec add_input_listener(tui(), input_listener()) -> fun(() -> ok).
 -spec before_terminal_start(state()) -> state().
 -spec after_terminal_start(state()) -> state().
 -spec before_terminal_stop(state()) -> state().
@@ -118,10 +147,10 @@
 -spec do_render(state()) -> state().
 -spec do_stop(state()) -> state().
 -spec init({pid(), [{atom(), term()}]}) -> {ok, state()}.
--spec handle_call(term(), {pid(), term()}, state()) ->
+-spec handle_call(call_request(), {pid(), term()}, state()) ->
     {reply, term(), state()} | {noreply, state()}.
--spec handle_cast(term(), state()) -> {noreply, state()}.
--spec handle_info(term(), state()) -> {noreply, state()}.
+-spec handle_cast(cast_message(), state()) -> {noreply, state()}.
+-spec handle_info(info_message(), state()) -> {noreply, state()}.
 
 -define(CURSOR_MARKER, <<"\e_pi:c", 7>>).
 -define(FAKE_CURSOR_START, <<"\e_pi:fc", 7>>).
@@ -428,10 +457,14 @@ after_terminal_stop(S) -> S.
 
 start(Tui) -> gen_server:call(Tui, tui_start).
 stop(Tui) -> gen_server:call(Tui, tui_stop).
-request_render(Tui) -> erlang:send(Tui, request_render).
+request_render(Tui) ->
+    _ = erlang:send(Tui, request_render),
+    ok.
 render_now(Tui) -> gen_server:call(Tui, render_now).
 reset_render_state(Tui) -> gen_server:call(Tui, reset_render_state).
-invalidate(Tui) -> erlang:send(Tui, invalidate).
+invalidate(Tui) ->
+    _ = erlang:send(Tui, invalidate),
+    ok.
 
 make_env(S) ->
     Term = S#state.terminal,
@@ -577,8 +610,6 @@ handle_cast({fork_fiber, Fun}, S) ->
             false -> _ = erlang:spawn(Fun);
             true -> ok
         end,
-    {noreply, S};
-handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info({terminal_input, Data}, S) ->
@@ -740,30 +771,36 @@ handle_terminal_input(S, Data) ->
                         true ->
                             S1;
                         false ->
-                            OnDebug = S1#state.on_debug,
-                            case
-                                is_function(OnDebug) andalso
-                                    pi_keys:matches_key(
-                                        Current, <<"shift+ctrl+d">>
-                                    )
-                            of
-                                true ->
-                                    OnDebug(),
-                                    S1;
-                                false ->
-                                    case S1#state.focused of
-                                        #{id := Id, module := FModule} ->
-                                            S2 = dispatch_input(
-                                                S1, Id, FModule, Current
-                                            ),
-                                            Module2 = S2#state.module,
-                                            Module2:do_render(S2);
-                                        nil ->
-                                            S1
-                                    end
+                            case S1#state.on_debug of
+                                OnDebug when is_function(OnDebug, 0) ->
+                                    case
+                                        pi_keys:matches_key(
+                                            Current, <<"shift+ctrl+d">>
+                                        )
+                                    of
+                                        true ->
+                                            OnDebug(),
+                                            S1;
+                                        false ->
+                                            dispatch_input_to_focused(
+                                                S1, Current
+                                            )
+                                    end;
+                                nil ->
+                                    dispatch_input_to_focused(S1, Current)
                             end
                     end
             end
+    end.
+
+dispatch_input_to_focused(S, Current) ->
+    case S#state.focused of
+        #{id := Id, module := FModule} ->
+            S1 = dispatch_input(S, Id, FModule, Current),
+            Module = S1#state.module,
+            Module:do_render(S1);
+        nil ->
+            S
     end.
 
 dispatch_input(S, Id, Module, Data) ->

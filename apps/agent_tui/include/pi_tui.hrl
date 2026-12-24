@@ -15,7 +15,7 @@
                     (binary()) -> consume | continue | {rewrite, binary()}
                 )}
             ],
-    on_debug = nil :: fun((any()) -> any()) | nil,
+    on_debug = nil :: fun(() -> any()) | nil,
     components = #{} :: #{integer() => {module(), map()}},
     next_id = 1 :: pos_integer(),
     intervals = #{} :: #{integer() => {reference(), pos_integer()}},
@@ -27,7 +27,7 @@
     hardware_cursor_row = 0 :: non_neg_integer(),
     max_lines_rendered = 0 :: non_neg_integer(),
     previous_viewport_top = 0 :: non_neg_integer(),
-    layout_tree = nil :: term() | nil,
+    layout_tree = nil :: pi_layout:layout_node() | nil,
     alt_screen_active = false :: boolean(),
     previous_screen = [] :: [binary()],
     scroll_keys_enabled = true :: boolean(),

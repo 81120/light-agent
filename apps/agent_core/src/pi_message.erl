@@ -83,8 +83,8 @@
 
 -type custom_message() :: #{
     type := custom,
-    kind := term(),
-    payload := term(),
+    kind := binary(),
+    payload := json:encode_value(),
     timestamp := timestamp()
 }.
 
@@ -106,8 +106,9 @@
 -spec user_parts([content_part()], timestamp()) -> user_message().
 -spec assistant_text(binary()) -> assistant_message().
 -spec assistant_text(binary(), [option()]) -> assistant_message().
--spec custom(term(), term()) -> custom_message().
--spec custom(term(), term(), timestamp()) -> custom_message().
+-spec custom(binary(), json:encode_value()) -> custom_message().
+-spec custom(binary(), json:encode_value(), timestamp()) ->
+    custom_message().
 -spec tool_call(binary(), binary(), map(), binary() | nil) -> tool_call().
 -spec type(message()) -> system | user | assistant | tool_result | custom.
 -spec role(message()) -> binary().

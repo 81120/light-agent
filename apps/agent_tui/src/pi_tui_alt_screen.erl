@@ -25,6 +25,8 @@
     do_render/1
 ]).
 
+-export_type([module_msg/0]).
+
 -spec page_scroll_overlap() -> non_neg_integer().
 -spec mouse_wheel_lines() -> pos_integer().
 -spec parse_sgr_mouse(binary()) -> {integer(), boolean()} | nil.
@@ -33,14 +35,24 @@
 -spec start_link(pid()) -> {ok, pid()} | {error, term()} | ignore.
 -spec start_link(pid(), [{atom(), term()}]) ->
     {ok, pid()} | {error, term()} | ignore.
--spec set_layout_tree(pi_tui:tui(), term()) -> ok.
+-type module_msg() ::
+    {set_layout_tree, pi_layout:layout_node()}
+    | {set_default_style, binary() | nil}
+    | {set_scroll_keys_enabled, boolean()}
+    | get_primary_scroll_view
+    | {scroll_by, integer()}
+    | scroll_to_top
+    | scroll_to_bottom.
+
+-spec set_layout_tree(pi_tui:tui(), pi_layout:layout_node()) -> ok.
 -spec set_default_style(pi_tui:tui(), binary() | nil) -> ok.
 -spec set_scroll_keys_enabled(pi_tui:tui(), boolean()) -> ok.
 -spec get_primary_scroll_view(pi_tui:tui()) -> pi_component:component() | nil.
 -spec scroll_by(pi_tui:tui(), integer()) -> ok.
 -spec scroll_to_top(pi_tui:tui()) -> ok.
 -spec scroll_to_bottom(pi_tui:tui()) -> ok.
--spec handle_msg(term(), pi_tui:state()) -> {reply, term(), pi_tui:state()}.
+-spec handle_msg(module_msg(), pi_tui:state()) ->
+    {reply, term(), pi_tui:state()}.
 -spec before_terminal_start(pi_tui:state()) -> pi_tui:state().
 -spec before_terminal_stop(pi_tui:state()) -> pi_tui:state().
 -spec after_terminal_start(pi_tui:state()) -> pi_tui:state().

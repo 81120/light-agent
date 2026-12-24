@@ -30,12 +30,16 @@ load_raw(Path) ->
     Json = maps:remove(<<"__metadata__">>, json:decode(HeaderBin)),
     maps:map(
         fun(_Name, Meta) ->
-            {Start, Stop} = list_to_tuple(maps:get(<<"data_offsets">>, Meta)),
-            #{
-                dtype => maps:get(<<"dtype">>, Meta),
-                shape => maps:get(<<"shape">>, Meta),
-                data => binary_part(Body, Start, Stop - Start)
-            }
+            case maps:get(<<"data_offsets">>, Meta) of
+                [Start, Stop] when is_integer(Start), is_integer(Stop) ->
+                    #{
+                        dtype => maps:get(<<"dtype">>, Meta),
+                        shape => maps:get(<<"shape">>, Meta),
+                        data => binary_part(Body, Start, Stop - Start)
+                    };
+                _ ->
+                    erlang:error({invalid_data_offsets, Meta})
+            end
         end,
         Json
     ).

@@ -269,10 +269,7 @@ maybe_input_log(Tui) ->
                 pi_tui:add_input_listener(
                     Tui,
                     fun(Data) ->
-                        Line =
-                            unicode:characters_to_binary(
-                                io_lib:format("~p", [Data])
-                            ),
+                        Line = format_term(Data),
                         _ = file:write_file(Path, <<Line/binary, "\n">>, [
                             append
                         ]),
@@ -562,3 +559,9 @@ schedule_tick() ->
 cwd() ->
     {ok, Dir} = file:get_cwd(),
     list_to_binary(Dir).
+
+format_term(Term) ->
+    case unicode:characters_to_binary(io_lib:format("~p", [Term])) of
+        Bin when is_binary(Bin) -> Bin;
+        Error -> erlang:error({format_failed, Error})
+    end.

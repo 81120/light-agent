@@ -8,7 +8,10 @@
 -spec stop(term()) -> ok.
 
 start(_Type, _Args) ->
-    pi_core_sup:start_link().
+    case pi_core_sup:start_link() of
+        ignore -> {error, ignore};
+        Result -> Result
+    end.
 
 stop(_State) ->
     ok.

@@ -31,7 +31,8 @@
 -spec usage_of_json(map() | term()) -> pi_usage:usage().
 -spec chat_completions_url(binary()) -> binary().
 -spec parse_arguments(binary()) -> {map(), binary() | nil}.
--spec error_message(pi_model:model(), atom(), binary()) -> pi_message:message().
+-spec error_message(pi_model:model(), error | aborted, binary()) ->
+    pi_message:message().
 -spec ensure_otp_paths() -> ok.
 
 create() ->

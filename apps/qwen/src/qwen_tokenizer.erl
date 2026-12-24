@@ -313,7 +313,10 @@
 }).
 
 nfc(S) ->
-    unicode:characters_to_nfc_binary(S).
+    case unicode:characters_to_nfc_binary(S) of
+        Bin when is_binary(Bin) -> Bin;
+        Error -> erlang:error({unicode_nfc_failed, Error})
+    end.
 
 token_id(T, Token) ->
     case maps:find(Token, maps:get(vocab, T)) of
@@ -362,9 +365,13 @@ decode_token(T, Id) ->
     end.
 
 pretokenize(S) ->
-    Chars0 = unicode:characters_to_list(S),
-    Chars = list_to_tuple(Chars0),
-    do_pretokenize(Chars, 0, tuple_size(Chars), []).
+    case unicode:characters_to_list(S) of
+        Chars0 when is_list(Chars0) ->
+            Chars = list_to_tuple(Chars0),
+            do_pretokenize(Chars, 0, tuple_size(Chars), []);
+        Error ->
+            erlang:error({unicode_list_failed, Error})
+    end.
 
 do_pretokenize(_Chars, I, N, Acc) when I >= N ->
     lists:reverse(Acc);

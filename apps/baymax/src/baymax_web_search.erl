@@ -99,14 +99,14 @@ run_search(ApiKey, Query, MaxResults) ->
                 );
             {error, Reason} ->
                 pi_tool:text(
-                    unicode:characters_to_binary(io_lib:format("~p", [Reason])),
+                    format_term(Reason),
                     [{is_error, true}]
                 )
         end
     catch
         error:Reason2 ->
             pi_tool:text(
-                unicode:characters_to_binary(io_lib:format("~p", [Reason2])),
+                format_term(Reason2),
                 [{is_error, true}]
             )
     end.
@@ -213,3 +213,9 @@ join([], _Sep) ->
     <<>>;
 join([H | T], Sep) ->
     lists:foldl(fun(X, Acc) -> <<Acc/binary, Sep/binary, X/binary>> end, H, T).
+
+format_term(Term) ->
+    case unicode:characters_to_binary(io_lib:format("~p", [Term])) of
+        Bin when is_binary(Bin) -> Bin;
+        Error -> erlang:error({format_failed, Error})
+    end.
