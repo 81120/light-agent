@@ -321,12 +321,54 @@ collect_http(ReqId, Stream, Model, Signal, Emit, Raw, SawData) ->
                     Emit({assistant_error, error, Message}),
                     Message
             end;
+        {http, {ReqId, {{_Version, Status, _Reason}, _Headers, Body}}} when
+            is_integer(Status)
+        ->
+            handle_http_response(Status, Body, Stream, Model, Signal, Emit);
         {http, {ReqId, {error, Reason}}} ->
             erlang:error({http_error, Reason})
     after 600000 ->
         httpc:cancel_request(ReqId),
         erlang:error(timeout)
     end.
+
+handle_http_response(Status, Body, Stream, Model, Signal, Emit) ->
+    case Status >= 200 andalso Status < 300 of
+        true ->
+            case saw_data(Body) of
+                true ->
+                    Stream1 = pi_openai_stream:chunk(Stream, Body, Emit),
+                    pi_openai_stream:finish(Stream1, Signal, Emit);
+                false ->
+                    fail_stream(
+                        Model,
+                        <<"Provider returned an invalid streaming response: ",
+                            (truncate_body(Body))/binary>>,
+                        Emit
+                    )
+            end;
+        false ->
+            fail_stream(
+                Model,
+                <<"HTTP ", (integer_to_binary(Status))/binary, ": ",
+                    (truncate_body(Body))/binary>>,
+                Emit
+            )
+    end.
+
+fail_stream(Model, Text, Emit) ->
+    Message = error_message(Model, error, Text),
+    Emit({assistant_error, error, Message}),
+    Message.
+
+truncate_body(Body) when is_binary(Body) ->
+    Trimmed = string:trim(Body),
+    case byte_size(Trimmed) > 1000 of
+        true -> binary_part(Trimmed, 0, 1000);
+        false -> Trimmed
+    end;
+truncate_body(Body) ->
+    iolist_to_binary(io_lib:format("~p", [Body])).
 
 saw_data(Data) ->
     binary:match(Data, <<"data:">>) =/= nomatch.

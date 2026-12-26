@@ -140,3 +140,42 @@ http_streaming_test() ->
     Deltas = iolist_to_binary([D || {text_delta, _I, D, _P} <- collect_events()]),
     ?assertEqual(<<"Hello">>, Deltas),
     gen_tcp:close(Listen).
+
+http_error_status_test() ->
+    {ok, Listen} = gen_tcp:listen(0, [
+        binary, {packet, raw}, {active, false}, {reuseaddr, true}
+    ]),
+    {ok, Port} = inet:port(Listen),
+    Body = <<"{\"error\":{\"message\":\"rate limit exceeded\"}}">>,
+    _Server = spawn(fun() ->
+        case gen_tcp:accept(Listen, 5000) of
+            {ok, Socket} ->
+                _ = gen_tcp:recv(Socket, 0, 2000),
+                Header =
+                    <<"HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: ",
+                        (integer_to_binary(byte_size(Body)))/binary,
+                        "\r\nconnection: close\r\n\r\n">>,
+                gen_tcp:send(Socket, <<Header/binary, Body/binary>>),
+                _ = gen_tcp:recv(Socket, 0, 1000),
+                gen_tcp:close(Socket);
+            {error, _} ->
+                ok
+        end
+    end),
+    Model = (model())#{
+        base_url =>
+            <<"http://localhost:", (integer_to_binary(Port))/binary, "/v1">>
+    },
+    StreamFn = pi_openai:create([{api_key, <<"test-key">>}]),
+    Context = #{messages => [pi_message:user(<<"hi">>)], tools => []},
+    Options = #{api_key => <<"test-key">>, signal => pi_signal:create()},
+    Final = StreamFn(Model, Context, Options, fun(_) -> ok end),
+    ?assertEqual(error, maps:get(stop_reason, Final)),
+    case maps:get(error_message, Final) of
+        Error when is_binary(Error) ->
+            ?assertNotEqual(nomatch, binary:match(Error, <<"429">>)),
+            ?assertNotEqual(nomatch, binary:match(Error, <<"rate limit">>));
+        Other ->
+            erlang:error({unexpected_error_message, Other})
+    end,
+    gen_tcp:close(Listen).

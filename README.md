@@ -28,7 +28,7 @@ It is a small, readable agent runtime rather than a full product:
 - a local Qwen3 embedding/reranking client (`qwen`): Hugging Face Hub
   cache reuse plus a length-prefixed JSON port to an external inference
   helper
-- 122 eunit tests: 19 agent-runtime, 4 LLM, 33 ACP, 49 baymax, 17 qwen
+- 123 eunit tests: 19 agent-runtime, 5 LLM, 33 ACP, 49 baymax, 17 qwen
 - pure Erlang/OTP; the runtime uses only OTP standard libraries
   (built-in `json`, `inets`/`httpc`, `gen_server`, `ssl`, `atomics`)
 

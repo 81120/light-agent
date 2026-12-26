@@ -247,7 +247,7 @@ prefer classic records for consistency when editing them.
 
 - eunit suites live in `apps/agent_core/test`, `apps/agent_llm/test`,
   `apps/acp/test`, `apps/baymax/test`, and `apps/qwen/test` (hub,
-  safetensors, tokenizer + 45-case reference suite, model). 122 tests
+  safetensors, tokenizer + 45-case reference suite, model). 123 tests
   total.
 - Agent tests use the `pi_scripted` provider (deterministic `stream_fn`)
   — never hit the network in tests. ACP library tests use a fake handler
