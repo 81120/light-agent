@@ -21,7 +21,8 @@ agent_core/   fundamental agent building: pi_message (transcript maps),
               pi_agent (GenServer + async loop), pi_loop, pi_model,
               pi_tool, pi_schema, pi_json_schema, pi_signal,
               pi_builtin_tools (aggregating the one module per tool:
-              pi_read_file, pi_write_file, pi_bash)
+              pi_read_file, pi_write_file, pi_list_files,
+              pi_search_code, pi_bash)
 agent_llm/    connects LLMs to the agent: pi_openai (stream_fn provider),
               pi_openai_stream, pi_sse, pi_dotenv; depends on agent_core
 baymax/       baymax ACP agent: baymax_config (env/.env → provider),
@@ -246,7 +247,7 @@ prefer classic records for consistency when editing them.
 
 - eunit suites live in `apps/agent_core/test`, `apps/agent_llm/test`,
   `apps/acp/test`, `apps/baymax/test`, and `apps/qwen/test` (hub,
-  safetensors, tokenizer + 45-case reference suite, model). 114 tests
+  safetensors, tokenizer + 45-case reference suite, model). 122 tests
   total.
 - Agent tests use the `pi_scripted` provider (deterministic `stream_fn`)
   — never hit the network in tests. ACP library tests use a fake handler

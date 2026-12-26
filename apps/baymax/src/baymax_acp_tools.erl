@@ -8,7 +8,13 @@
 
 build(Bridge) ->
     Caps = maps:get(client_caps, Bridge),
-    Base = [read_tool(Bridge), write_tool(Bridge), bash_tool(Bridge)],
+    Base = [
+        read_tool(Bridge),
+        write_tool(Bridge),
+        list_files_tool(Bridge),
+        search_code_tool(Bridge),
+        bash_tool(Bridge)
+    ],
     Tools0 =
         baymax_tools:with_web_search(Base) ++
             [
@@ -22,8 +28,20 @@ build(Bridge) ->
     Tools.
 
 build_child(Bridge) ->
-    Tools0 = baysub_web_search([read_tool(Bridge)]),
+    Tools0 = baysub_web_search(
+        [
+            read_tool(Bridge),
+            list_files_tool(Bridge),
+            search_code_tool(Bridge)
+        ]
+    ),
     Tools0.
+
+list_files_tool(Bridge) ->
+    pi_list_files:create(maps:get(cwd, Bridge)).
+
+search_code_tool(Bridge) ->
+    pi_search_code:create(maps:get(cwd, Bridge)).
 
 baysub_web_search(Tools) ->
     baymax_tools:with_web_search(Tools).

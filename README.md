@@ -17,7 +17,7 @@ It is a small, readable agent runtime rather than a full product:
 - a stateful `pi_agent` GenServer with async runs, event subscription,
   queueing, and cooperative abort
 - an OpenAI-compatible streaming provider
-- filesystem/shell tools (`read_file`, `write_file`, `bash`)
+- filesystem/search/shell tools (`read_file`, `write_file`, `list_files`, `search_code`, `bash`)
 - an ACP (Agent Client Protocol v1) stdio server (`baymax` /
   `baymax --acp`) for clients such as Zed's agent panel: persisted
   sessions, full session lifecycle, modes/config options, MCP stdio +
@@ -28,7 +28,7 @@ It is a small, readable agent runtime rather than a full product:
 - a local Qwen3 embedding/reranking client (`qwen`): Hugging Face Hub
   cache reuse plus a length-prefixed JSON port to an external inference
   helper
-- 114 eunit tests: 13 agent-runtime, 4 LLM, 33 ACP, 47 baymax, 17 qwen
+- 122 eunit tests: 19 agent-runtime, 4 LLM, 33 ACP, 49 baymax, 17 qwen
 - pure Erlang/OTP; the runtime uses only OTP standard libraries
   (built-in `json`, `inets`/`httpc`, `gen_server`, `ssl`, `atomics`)
 
@@ -92,6 +92,9 @@ whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
 `qwen_port:available/0` is `false`, `qwen_model` calls raise
 `{qwen_port, no_helper}`, and the integration tests skip.
 
+The `search_code` tool uses ripgrep (`rg`) from `RG_BIN`, `PATH`, or common
+install locations (`/opt/homebrew/bin/rg`, `/usr/local/bin/rg`, `/usr/bin/rg`).
+
 ## Project layout
 
 ```
@@ -124,6 +127,8 @@ whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
     │   ├── pi_tool_helpers.erl # shared arg access + path resolution
     │   ├── pi_read_file.erl
     │   ├── pi_write_file.erl
+    │   ├── pi_list_files.erl   # directory listing + glob filter
+    │   ├── pi_search_code.erl  # ripgrep code/symbol/text search
     │   └── pi_bash.erl
     ├── agent_llm/        # connects LLMs to the agent (depends on agent_core)
     │   ├── pi_dotenv.erl       # minimal .env loader (KEY=VALUE, comments)
@@ -165,8 +170,12 @@ the environment/.env and implements the `acp_handler` callbacks on top
 of the standalone `acp` library. It has no built-in terminal UI; clients
 such as Zed provide the interface over ACP.
 
-- Tools: `read_file`, `write_file`, `bash` (client fs/terminal bridged
-  when advertised), `web_search`, `ask_user` (form elicitation),
+- Tools: `read_file`, `write_file`, `list_files` (directory listing with
+  glob filtering), `search_code` (ripgrep search for code/symbols/text
+  with regex/literal, glob, type, whole-word, case and limit options;
+  requires `rg`, configurable via `RG_BIN`), `bash` (client
+  fs/terminal bridged when advertised), `web_search`, `ask_user` (form
+  elicitation),
   `update_plan`, `delegate_task` (read-only child subagent), and MCP
   tools from client-configured stdio/HTTP MCP servers
   (`mcp__<server>__<tool>`).
@@ -568,7 +577,7 @@ assistant source order, matching pi.
 1. **Anthropic provider** — reuse `stream_fn`; map thinking blocks and tool
    use.
 2. **Retries/backoff** — wrap `stream_fn`; keep the no-raise contract.
-3. **More tools** — `edit_file`, `glob`, `grep`, `apply_patch`.
+3. **More tools** — `edit_file`, `apply_patch`.
 4. **Automatic compaction** — trigger compaction from token estimates via
    `transform_context`.
 

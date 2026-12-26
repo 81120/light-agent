@@ -379,4 +379,13 @@ transform_and_convert_test() ->
 
 builtin_tools_set_test() ->
     Names = [maps:get(name, T) || T <- pi_builtin_tools:create()],
-    ?assertEqual([<<"read_file">>, <<"write_file">>, <<"bash">>], Names).
+    ?assertEqual(
+        [
+            <<"read_file">>,
+            <<"write_file">>,
+            <<"list_files">>,
+            <<"search_code">>,
+            <<"bash">>
+        ],
+        Names
+    ).

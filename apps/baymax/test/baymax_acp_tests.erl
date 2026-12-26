@@ -1372,9 +1372,18 @@ baymax_tools_test() ->
     ?assertNotEqual(nomatch, binary:match(Prompt, <<"Baymax">>)),
     Names = [
         maps:get(name, Tool)
-     || Tool <- lists:sublist(baymax_tools:build_local(nil), 3)
+     || Tool <- lists:sublist(baymax_tools:build_local(nil), 5)
     ],
-    ?assertEqual([<<"read_file">>, <<"write_file">>, <<"bash">>], Names).
+    ?assertEqual(
+        [
+            <<"read_file">>,
+            <<"write_file">>,
+            <<"list_files">>,
+            <<"search_code">>,
+            <<"bash">>
+        ],
+        Names
+    ).
 
 session_management_test() ->
     Temp = temp_dir(),
@@ -2329,6 +2338,69 @@ message_id_updates_test() ->
             Ids = [maps:get(<<"messageId">>, C, undefined) || C <- Chunks],
             ?assert(lists:all(fun is_binary/1, Ids)),
             ?assertEqual(1, length(lists:usort(Ids)))
+        end)
+    after
+        file:del_dir_r(Temp)
+    end.
+
+list_files_tool_test() ->
+    Temp = temp_dir(),
+    Steps = [
+        {call_tools, [
+            {<<"list_files">>, #{<<"glob">> => <<"*.txt">>}}
+        ]},
+        {say, <<"listed">>}
+    ],
+    try
+        ok = file:write_file(filename:join(Temp, <<"note.txt">>), <<"x">>),
+        with_scripted(Steps, fun(Conn) ->
+            init_conn(Conn, #{}),
+            SessionId = new_session(Conn, 2, Temp),
+            send_prompt(Conn, 3, SessionId, <<"list">>),
+            {ok, #{<<"stopReason">> := <<"end_turn">>}, Acc} =
+                await_prompt(Conn, 3, no_handler(), []),
+            [Call] = find_tool_call(updates(Acc), <<"list_files">>),
+            ?assertEqual(<<"List files">>, maps:get(<<"title">>, Call)),
+            ?assertEqual(<<"read">>, maps:get(<<"kind">>, Call)),
+            CallId = maps:get(<<"toolCallId">>, Call),
+            [Done] = completed_tool_update(updates(Acc), CallId),
+            ?assertEqual(
+                <<"note.txt">>, update_text(Done)
+            )
+        end)
+    after
+        file:del_dir_r(Temp)
+    end.
+
+search_code_tool_test() ->
+    Temp = temp_dir(),
+    Steps = [
+        {call_tools, [
+            {<<"search_code">>, #{<<"query">> => <<"hello">>}}
+        ]},
+        {say, <<"searched">>}
+    ],
+    try
+        ok = file:write_file(
+            filename:join(Temp, <<"note.txt">>), <<"hello\n">>
+        ),
+        with_scripted(Steps, fun(Conn) ->
+            init_conn(Conn, #{}),
+            SessionId = new_session(Conn, 2, Temp),
+            send_prompt(Conn, 3, SessionId, <<"search">>),
+            {ok, #{<<"stopReason">> := <<"end_turn">>}, Acc} =
+                await_prompt(Conn, 3, no_handler(), []),
+            [Call] = find_tool_call(updates(Acc), <<"search_code">>),
+            ?assertEqual(
+                <<"Search code: hello">>, maps:get(<<"title">>, Call)
+            ),
+            ?assertEqual(<<"search">>, maps:get(<<"kind">>, Call)),
+            CallId = maps:get(<<"toolCallId">>, Call),
+            [Done] = completed_tool_update(updates(Acc), CallId),
+            ?assertNotEqual(
+                nomatch,
+                binary:match(update_text(Done), <<"note.txt:1:1: hello">>)
+            )
         end)
     after
         file:del_dir_r(Temp)

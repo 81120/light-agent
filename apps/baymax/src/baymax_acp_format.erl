@@ -162,6 +162,15 @@ tool_title(<<"read_file">>, Args) ->
     path_title(<<"Read ">>, Args, <<"Read file">>);
 tool_title(<<"write_file">>, Args) ->
     path_title(<<"Write ">>, Args, <<"Write file">>);
+tool_title(<<"list_files">>, Args) ->
+    path_title(<<"List ">>, Args, <<"List files">>);
+tool_title(<<"search_code">>, Args) ->
+    case maps:get(<<"query">>, Args, nil) of
+        Query when is_binary(Query), Query =/= <<>> ->
+            <<"Search code: ", Query/binary>>;
+        _ ->
+            <<"Search code">>
+    end;
 tool_title(<<"bash">>, Args) ->
     case maps:get(<<"command">>, Args, nil) of
         Command when is_binary(Command), Command =/= <<>> ->
@@ -189,12 +198,16 @@ path_title(Prefix, Args, Default) ->
 
 tool_kind(<<"read_file">>) -> <<"read">>;
 tool_kind(<<"write_file">>) -> <<"edit">>;
+tool_kind(<<"list_files">>) -> <<"read">>;
+tool_kind(<<"search_code">>) -> <<"search">>;
 tool_kind(<<"bash">>) -> <<"execute">>;
 tool_kind(<<"web_search">>) -> <<"search">>;
 tool_kind(_) -> <<"other">>.
 
 tool_locations(Name, Args, Cwd) when
-    Name =:= <<"read_file">>; Name =:= <<"write_file">>
+    Name =:= <<"read_file">>;
+    Name =:= <<"write_file">>;
+    Name =:= <<"list_files">>
 ->
     case maps:get(<<"path">>, Args, nil) of
         Path when is_binary(Path), Path =/= <<>> ->
