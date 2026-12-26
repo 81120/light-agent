@@ -1,8 +1,9 @@
 # AGENTS.md — project conventions for pi (baymax)
 
 A native Erlang/OTP port of
-`@earendil-works/pi-agent-core`: agent runtime + TUI, and the `baymax`
-app — a smart personal agent. Follow these rules in every change.
+`@earendil-works/pi-agent-core`: agent runtime and an ACP server, and the
+`baymax` app — a smart personal agent for ACP clients. Follow these rules
+in every change.
 
 ## Apps
 
@@ -10,6 +11,12 @@ Five rebar3 apps in this umbrella project, one directory each under
 `apps/`, modules in `apps/<app>/src/*.erl`:
 
 ```
+acp/          standalone Agent Client Protocol server library: acp
+              (stdio runner + public API), acp_conn (JSON-RPC
+              connection, sessions, child sessions, client requests),
+              acp_handler (agent callback behaviour), acp_protocol (pure
+              validation + conversion helpers), acp_updates (session
+              update and notification constructors); no app deps
 agent_core/   fundamental agent building: pi_message (transcript maps),
               pi_agent (GenServer + async loop), pi_loop, pi_model,
               pi_tool, pi_schema, pi_json_schema, pi_signal,
@@ -17,15 +24,19 @@ agent_core/   fundamental agent building: pi_message (transcript maps),
               pi_read_file, pi_write_file, pi_bash)
 agent_llm/    connects LLMs to the agent: pi_openai (stream_fn provider),
               pi_openai_stream, pi_sse, pi_dotenv; depends on agent_core
-agent_tui/    the terminal UI: pi_tui, pi_tui_alt_screen, pi_tui_render,
-              pi_component, pi_env, pi_layout, pi_editor, pi_markdown*,
-              pi_terminal, ...; depends on neither agent app
-baymax/       the app: baymax_config (env/.env → provider), baymax_fmt
-              (styling + formatting), baymax_flags, baymax_palette_view,
-              baymax_transcript (streaming view over agent events),
-              baymax_app (composition root + run loop), baymax_web_search
-              (app-level tool), baymax (escript entry); depends on
-              agent_core, agent_llm, and agent_tui
+baymax/       baymax ACP agent: baymax_config (env/.env → provider),
+              baymax_tools (shared prompt/tool assembly),
+              baymax_web_search (app-level tool), baymax_acp_handler
+              (acp_handler callbacks + persistence + load replay),
+              baymax_acp_session (one pi_agent per session + event
+              bridge), baymax_acp_format (transcript/tool → ACP
+              updates), baymax_acp_tools (client fs/terminal/permission
+              tool bridge), baymax_mcp (MCP stdio + Streamable HTTP
+              clients), baymax_subagent (child subagent sessions),
+              baymax_ask_user (elicitation tool), baymax_plan_tool (plan
+              updates), baymax_session_store (persisted ACP session JSON
+              store), baymax (escript entry: ACP default, `--acp`/`acp`
+              aliases); depends on agent_core, agent_llm, and acp
 qwen/         local Qwen3 embedding + reranking: qwen_hub (Hugging Face
               Hub cache: locate/ensure, standard models--ORG--NAME
               layout), qwen_safetensors, qwen_tokenizer (byte-level BPE,
@@ -34,26 +45,26 @@ qwen/         local Qwen3 embedding + reranking: qwen_hub (Hugging Face
               helper); no app deps
 ```
 
-- Module prefixes are `pi_*` (agent_core/agent_llm/agent_tui),
+- Module prefixes are `pi_*` (agent_core/agent_llm), `acp_*` (acp),
   `baymax_*` (baymax), and `qwen_*` (qwen), e.g. `pi_agent`, `pi_loop`,
-  `pi_openai`, `pi_schema`.
+  `pi_openai`, `pi_schema`, `acp_protocol`.
 - `agent_core`'s application starts only `pi_core_sup`, a dynamic
   supervisor for prompt runs and parallel tool tasks
   (`pi_task:start_link/1`). There is no shared ETS state anywhere in the
-  project: `pi_agent` is a GenServer owning its own state, and all TUI
-  widget state lives inside the TUI GenServer.
+  project: `pi_agent` is a GenServer owning its own state, and ACP
+  connection/session state lives in `acp_conn`/`baymax_acp_session`.
 
 ## Commands
 
 ```sh
 rebar3 compile         # compile the whole umbrella
-rebar3 eunit           # all suites (agent + agent_tui + baymax + qwen)
+rebar3 eunit           # all suites (agent + acp + baymax + qwen)
 rebar3 fmt -w          # erlfmt, print width 80; MUST be clean
 rebar3 fmt --check     # verify formatting before finishing
 rebar3 lint            # Elvis: naming, complexity, structure, best practices
-elp eqwalize-all --no-connect  # eqWAlizer static type check
-rebar3 shell           # then: baymax_app:run()  (needs a TTY)
-rebar3 escriptize      # build _build/default/bin/baymax
+elp eqwalize-all --no-connect  # eqWAlizer (needs JRE/JDK on PATH or JAVA_HOME)
+rebar3 shell           # then: baymax:main([])  (ACP over stdio)
+rebar3 escriptize      # build _build/default/bin/baymax (ACP over stdio)
 ```
 
 The project is a pure Erlang/OTP 29 rebar3 umbrella. Tests are eunit
@@ -88,15 +99,12 @@ another module reads or updates:
 
 - `-import_record(Mod, [state])` does not give the importer the native
   representation, so the first `S#state{...}` update fails at runtime
-  with `badrecord` (this crashed `baymax_app:run/0` once).
-- Cross-module state belongs in a classic record in an include file.
-  `apps/agent_tui/include/pi_tui.hrl` defines `-record(state, {...})`
-  used by `pi_tui`, `pi_tui_alt_screen`, and `pi_tui_render` via
-  `-include("pi_tui.hrl")`. Add new fields there, once.
+  with `badrecord`.
+- Cross-module state belongs in a classic record in an include file, or
+  in a plain map.
 
-Records that never leave their module (`pi_agent`, `pi_terminal`,
-`pi_virtual_terminal`) may stay native, but prefer classic records for
-consistency when editing them.
+Records that never leave their module (`pi_agent`) may stay native, but
+prefer classic records for consistency when editing them.
 
 ## Style
 
@@ -112,10 +120,7 @@ consistency when editing them.
     assistant message with `stop_reason => error | aborted`.
 - Do not write comments in code.
 - Do not leave useless or dead code: when a change makes a function or
-  clause obsolete, delete it in the same change. Exception:
-  `agent_tui`'s ported public API surface (modules, functions, and
-  setters kept for upstream pi-agent-core parity, e.g. `pi_theme` or
-  test-only components) is deliberate, not dead code.
+  clause obsolete, delete it in the same change.
 - Use `-spec` on exported functions when it aids readability; put shared
   shapes in `-type`/`-export_type` alongside the module. `warnings_as_errors`
   is on: unused variables/imports/functions fail the build — prefix
@@ -152,9 +157,6 @@ consistency when editing them.
   keep assistant source order.
 - Abort is cooperative (`pi_signal` on `:atomics`, checked by
   providers/tools), not process kill.
-- The TUI runs in its own linked GenServer owning all widget state;
-  `pi_tui:request_render/1` sends a message to it and may be called from
-  any process.
 - Blocking sleep: `timer:sleep/1`; timers via `erlang:send_after/3`.
 
 ## Architecture boundaries (keep them)
@@ -173,47 +175,53 @@ consistency when editing them.
   tests for the minimal example).
 - The loop (`pi_loop:run/6`) owns turn scheduling and tool execution; the
   agent owns mutable state, listeners, and the steering/follow-up
-  queues. Don't leak loop internals into UI code; UIs subscribe and
-  render agent events.
+  queues. Don't leak loop internals into the ACP layer;
+  `baymax_acp_session` subscribes to agent events and translates them
+  into `session/update` notifications through `acp`.
 - Tools are `pi_tool:build/4,5` maps: JSON Schema (`pi_schema`) + an
   `execute` function. Argument validation
   (`pi_json_schema:validate_arguments/2`) runs before `execute`.
 
-## TUI rules (`agent_tui/`, the `baymax` app)
+## ACP rules (`apps/acp/`, `apps/baymax/`)
 
-- Components are modules registered with `pi_tui:register(Tui, Module,
-  Opts)`, which returns a `#{id, module, tui}` handle; all component
-  state lives in the TUI GenServer. They implement `init(Opts)`,
-  `render(State, Width, Env)`, and `handle_input(State, Data, Env)`.
-  Mutate state with `pi_component:update/2` (a cast into the TUI
-  journal) and follow with `pi_tui:request_render/1`; read it from
-  outside with `pi_component:state/1` or from
-  `pi_env:component_state/2` during render.
-- Rendering model: components return styled binaries and never position
-  the cursor; the cursor line carries the cursor marker and `pi_tui`
-  resolves it.
-- Layout is the explicit tree in `pi_layout`: leaf / vstack / hstack /
-  scroll with layout opts (`basis` / `grow` / `shrink` / `visible` as
-  closures). Visibility is decided per frame by closures reading
-  registered component state — never rebuild the tree per update.
-- Sizing: components only know height. In hstack, children get width
-  via `basis` (fixed) or `grow`/`shrink` weights; there is no intrinsic
-  width.
-- Inline TUI (`pi_tui` + `pi_tui_render`) paints into scrollback; the
-  alt-screen variant (`pi_tui_alt_screen`) paints a fixed viewport with
-  row diffs. The baymax app uses the alt-screen stack exclusively.
-- The alt-screen TUI renders **only on `request_render`**; anything that
-  must tick (clocks, loaders) calls `pi_tui:request_render/1` from a
-  process or event handler.
-- ANSI styling in the baymax app goes through the `baymax_fmt` aliases
-  (`accent`/`dim`/`green`/`red`/`yellow`/`blue`); measure text with
-  `pi_utils:visible_width/1`, wrap/slice with the `pi_utils`,
-  `pi_wrap`, and `pi_truncate` helpers — never `byte_size/1` on styled
-  strings. `pi_width` is the pure width table (East Asian
-  wide/fullwidth + zero-width) replacing uucp; segmentation is
-  `pi_utils:graphemes/1` replacing uuseg.
-- `pi_keys:matches_key/2` / `pi_keybindings` for input matching; new
-  bindings belong in `pi_keybindings`, not ad-hoc byte compares.
+- `acp` is a standalone ACP server library with no dependency on
+  `agent_core`, `agent_llm`, or `baymax`; keep baymax identity, model,
+  tools, transcript semantics, and persistence out of it. Agents consume
+  it through its public API (`acp:run/1`, `start_link/1`, `handle_line/2`,
+  `call_client/5`, `session_update/3`, `session_update_sync/3`,
+  `prompt_done/4`, `register_child/3`, `auth_status_update/2`,
+  `elicitation_complete/2`, `elicit/4,5`) and an `acp_handler`
+  implementation.
+- Keep protocol conversion and validation pure in `acp_protocol`,
+  connection state/session table/client requests in `acp_conn`, callback
+  behaviour and dispatch in `acp_handler`, and the stdio runner in `acp`.
+  In baymax, keep transcript/tool metadata formatting in
+  `baymax_acp_format`, one `pi_agent` per session in
+  `baymax_acp_session`, client fs/terminal/permission tool bridging in
+  `baymax_acp_tools`, MCP stdio/HTTP server clients in `baymax_mcp`,
+  subagent child sessions in `baymax_subagent`, elicitation and plan
+  tools in `baymax_ask_user`/`baymax_plan_tool`, identity/session
+  callbacks and load replay in `baymax_acp_handler`, and persisted JSON
+  transcripts in `baymax_session_store`. The `acp` library must stay
+  agent-agnostic: `_meta` passthrough, extension method hooks, update
+  capability gating (notices/compaction/plan/subagents), and child
+  session restrictions belong in `acp_protocol`/`acp_conn`/`acp_updates`;
+  baymax owns MCP, tools, auth status, and session behavior. MCP env and
+  headers are credentials: never log or persist them.
+- `baymax`, `baymax --acp`, and `baymax acp` speak newline-delimited
+  JSON-RPC 2.0 over stdin/stdout. stdout carries protocol lines only;
+  logs and diagnostics go to stderr. Advertise only capabilities that are
+  actually implemented. There is no built-in terminal UI; clients provide
+  the interface over ACP.
+- The session `cwd` is the authoritative base path for tools. Client
+  permission and fs calls must be gated by advertised client
+  capabilities; use the local fallback otherwise.
+- ACP sessions are persisted under `$XDG_STATE_HOME/baymax/sessions`
+  (`BAYMAX_SESSION_DIR` overrides it); session IDs must pass
+  `baymax_session_store` validation. `session/load` must replay history
+  with `session/update` notifications before returning `{}` and continue
+  from the restored transcript. Tests inject a temporary store dir and
+  never write to the user's state directory.
 
 ## qwen rules (`apps/qwen/`)
 
@@ -236,21 +244,21 @@ consistency when editing them.
 
 ## Testing
 
-- eunit suites live in `apps/agent_core/test`, `apps/agent_tui/test`,
-  `apps/agent_llm/test`, `apps/baymax/test`, and `apps/qwen/test`
-  (hub, safetensors, tokenizer + 45-case reference suite, model).
-  60 tests total.
+- eunit suites live in `apps/agent_core/test`, `apps/agent_llm/test`,
+  `apps/acp/test`, `apps/baymax/test`, and `apps/qwen/test` (hub,
+  safetensors, tokenizer + 45-case reference suite, model). 114 tests
+  total.
 - Agent tests use the `pi_scripted` provider (deterministic `stream_fn`)
-  — never hit the network in tests.
-- TUI tests use `pi_virtual_terminal` / component `render` against lists
-  of strings; assert on rendered lines or `pi_utils:visible_width/1`,
-  never on raw composited alt-screen output (it contains ANSI resets).
+  — never hit the network in tests. ACP library tests use a fake handler
+  and line writer; baymax ACP tests add a scripted provider and temporary
+  session store dir. Tests never use real stdio, a real provider, or the
+  user's state directory.
 - qwen tests are hermetic (raw binary fixtures); the real-model
   integration tests run only when the Qwen snapshots are already in the
   HF cache (`qwen_hub:locate/2` guard, silent skip otherwise) and the
   external inference helper is configured; they never download.
-- Every new layout node, component, or `pi_agent` feature needs a test
-  in the matching suite; run `rebar3 eunit` before finishing.
+- Every new ACP/session/agent-core feature needs a test in the matching
+  suite; run `rebar3 eunit` before finishing.
 - When updating code, keep everything around it consistent in the same
   change: verify the affected behavior still works (`rebar3 compile` /
   `rebar3 eunit`), fix anything the change broke, and update the related
@@ -259,8 +267,10 @@ consistency when editing them.
 
 ## Things that are deliberately out of scope
 
-No MCP, no session persistence, no retries/backoff, no Anthropic
-provider, no context compaction yet (see README "Next steps"). A native
-in-BEAM model implementation was deliberately avoided (`qwen` uses the
-external inference helper instead). If a task touches one of those,
-confirm scope before building it.
+No local terminal UI (integrate through ACP clients), no MCP SSE
+transport (deprecated; stdio and Streamable HTTP are supported), no
+retries/backoff, no Anthropic provider, no automatic context compaction
+trigger (manual `/compact` is supported; see README "Next steps"). A
+native in-BEAM model implementation was deliberately avoided (`qwen`
+uses the external inference helper instead). If a task touches one of
+those, confirm scope before building it.

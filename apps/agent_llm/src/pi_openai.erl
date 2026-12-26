@@ -371,9 +371,36 @@ part_to_openai({image, Data, MimeType}) ->
     #{
         <<"type">> => <<"image_url">>,
         <<"image_url">> => #{
-            <<"url">> => <<"data:", MimeType/binary, ";base64,", Data/binary>>
+            <<"url">> => <<
+                "data:",
+                MimeType/binary,
+                ";base64,",
+                (base64:encode(Data))/binary
+            >>
+        }
+    };
+part_to_openai({audio, Data, MimeType}) ->
+    #{
+        <<"type">> => <<"input_audio">>,
+        <<"input_audio">> => #{
+            <<"data">> => base64:encode(Data),
+            <<"format">> => audio_format(MimeType)
         }
     }.
+
+audio_format(MimeType) ->
+    case binary:split(MimeType, <<"/">>) of
+        [_Type, Subtype] ->
+            case Subtype of
+                <<"mpeg">> -> <<"mp3">>;
+                <<"mp3">> -> <<"mp3">>;
+                <<"wav">> -> <<"wav">>;
+                <<"x-wav">> -> <<"wav">>;
+                Other -> Other
+            end;
+        _ ->
+            <<"wav">>
+    end.
 
 json_int(Json, Key) ->
     case maps:get(Key, Json, nil) of

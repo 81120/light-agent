@@ -1,0 +1,8 @@
+{application, acp, [
+    {description, "Agent Client Protocol (ACP) server library"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []}
+]}.

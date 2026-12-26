@@ -34,9 +34,14 @@
 -type text_part() :: {text, binary()}.
 -type thinking_part() :: {thinking, binary(), binary() | nil}.
 -type image_part() :: {image, binary(), binary()}.
+-type audio_part() :: {audio, binary(), binary()}.
 -type tool_call_part() :: {tool_call, tool_call()}.
 -type content_part() ::
-    text_part() | thinking_part() | image_part() | tool_call_part().
+    text_part()
+    | thinking_part()
+    | image_part()
+    | audio_part()
+    | tool_call_part().
 -type stop_reason() :: stop | tool_use | length | error | aborted | pending.
 
 -type tool_call() :: #{

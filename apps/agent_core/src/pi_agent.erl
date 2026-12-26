@@ -16,6 +16,7 @@
     abort/1,
     reset/1,
     messages/1,
+    set_messages/2,
     tools/1,
     streaming/1,
     error/1,
@@ -80,6 +81,7 @@
 -spec abort(agent()) -> ok.
 -spec reset(agent()) -> ok.
 -spec messages(agent()) -> [pi_message:message()].
+-spec set_messages(agent(), [pi_message:message()]) -> ok.
 -spec tools(agent()) -> [pi_tool:tool()].
 -spec streaming(agent()) -> boolean().
 -spec error(agent()) -> binary() | nil.
@@ -140,6 +142,9 @@ reset(Agent) ->
 
 messages(Agent) ->
     gen_server:call(Agent, messages).
+
+set_messages(Agent, Messages) when is_list(Messages) ->
+    gen_server:call(Agent, {set_messages, Messages}).
 
 tools(Agent) ->
     gen_server:call(Agent, tools).
@@ -268,6 +273,8 @@ handle_call(reset, _From, State) ->
     }};
 handle_call(messages, _From, State) ->
     {reply, State#state.messages, State};
+handle_call({set_messages, Messages}, _From, State) ->
+    {reply, ok, State#state{messages = Messages}};
 handle_call(tools, _From, State) ->
     {reply, State#state.tools, State};
 handle_call('streaming?', _From, State) ->

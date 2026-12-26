@@ -2,7 +2,8 @@
 
 A native Erlang/OTP port of
 [`@earendil-works/pi-agent-core`](https://github.com/earendil-works/pi/tree/main/packages/agent):
-an agent runtime + TUI.
+an agent runtime and an ACP (Agent Client Protocol) server for clients
+such as Zed.
 
 It is a small, readable agent runtime rather than a full product:
 
@@ -17,10 +18,17 @@ It is a small, readable agent runtime rather than a full product:
   queueing, and cooperative abort
 - an OpenAI-compatible streaming provider
 - filesystem/shell tools (`read_file`, `write_file`, `bash`)
+- an ACP (Agent Client Protocol v1) stdio server (`baymax` /
+  `baymax --acp`) for clients such as Zed's agent panel: persisted
+  sessions, full session lifecycle, modes/config options, MCP stdio +
+  Streamable HTTP tools, client fs/terminal/permission/elicitation
+  bridging, plans, notices, slash commands, compaction, and subagent
+  child sessions; the reusable protocol and connection library lives in
+  the standalone `acp` app; there is no built-in terminal UI
 - a local Qwen3 embedding/reranking client (`qwen`): Hugging Face Hub
   cache reuse plus a length-prefixed JSON port to an external inference
   helper
-- 60 eunit tests: 13 agent-runtime, 4 LLM, 16 TUI, 10 baymax, 17 qwen
+- 114 eunit tests: 13 agent-runtime, 4 LLM, 33 ACP, 47 baymax, 17 qwen
 - pure Erlang/OTP; the runtime uses only OTP standard libraries
   (built-in `json`, `inets`/`httpc`, `gen_server`, `ssl`, `atomics`)
 
@@ -50,11 +58,34 @@ rebar3 compile
 rebar3 eunit
 rebar3 fmt -w         # erlfmt, print width 80
 rebar3 lint           # Elvis: naming, complexity, structure, best practices
-elp eqwalize-all --no-connect  # eqWAlizer static type check
-rebar3 shell          # then: baymax_app:run()  (needs a TTY)
-# or build the escript:
+elp eqwalize-all --no-connect  # eqWAlizer static type check (needs a JRE/JDK on PATH or JAVA_HOME)
+rebar3 shell          # then: baymax:main([])  (ACP over stdio)
+# build the escript and run the ACP agent over stdio
+# (newline-delimited JSON-RPC 2.0):
 rebar3 escriptize && _build/default/bin/baymax
+# `--acp` and `acp` are accepted as aliases:
+_build/default/bin/baymax --acp
 ```
+
+Baymax has no built-in terminal UI; use an ACP client such as Zed's
+agent panel.
+
+To use baymax from Zed's agent panel, register a custom agent server:
+
+```json
+"agent_servers": {
+  "baymax": {
+    "type": "custom",
+    "command": "/path/to/pi/_build/default/bin/baymax",
+    "args": ["--acp"]
+  }
+}
+```
+
+ACP inherits the environment of the client process; the server also
+reads `.env` from its working directory (the session workspace). If the
+client launches the agent from another workspace, export the variables in
+the client environment or source the repo `.env` in a wrapper command.
 
 The local Qwen models require an external inference helper (MLX/ONNX)
 whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
@@ -68,6 +99,12 @@ whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
 ├── rebar.config          # rebar3 umbrella: five apps under apps/
 ├── config/sys.config     # runtime config
 └── apps/
+    ├── acp/              # standalone Agent Client Protocol server library
+    │   ├── acp.erl             # stdio runner + public API for agents
+    │   ├── acp_conn.erl        # JSON-RPC connection, sessions/children, client calls
+    │   ├── acp_handler.erl     # agent callback behaviour + dispatch
+    │   ├── acp_protocol.erl    # pure ACP validation + conversion
+    │   └── acp_updates.erl     # session update/notification constructors
     ├── agent_core/       # fundamental agent building blocks (src/*.erl)
     │   ├── pi_message.erl      # transcript maps + constructors
     │   ├── pi_tool.erl         # tool maps (name, label, parameters, execute)
@@ -93,37 +130,20 @@ whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
     │   ├── pi_sse.erl          # incremental SSE line parser
     │   ├── pi_openai.erl       # streaming Chat Completions provider
     │   └── pi_openai_stream.erl# SSE accumulation, tool-call/usage mapping
-    ├── agent_tui/        # the terminal UI (incl/pi_tui.hrl state record)
-    │   ├── pi_terminal.erl         # raw terminal: fd-0 port, stty, latin1
-    │   ├── pi_virtual_terminal.erl # in-memory terminal for tests
-    │   ├── pi_tui.erl              # the TUI GenServer: render loop, focus,
-    │   │                           # input listeners, component state
-    │   ├── pi_tui_alt_screen.erl   # alt-screen TUI (1049/2026, sync output)
-    │   ├── pi_tui_render.erl       # inline frame diffing
-    │   ├── pi_component.erl        # component handle (state in the TUI)
-    │   ├── pi_env.erl              # render-time journal env
-    │   ├── pi_layout.erl           # explicit layout tree + compositing
-    │   ├── pi_scroll_view.erl      # scroll state (follow-end, clamping)
-    │   ├── pi_theme.erl            # truecolor palette + ANSI-safe painting
-    │   ├── pi_markdown*.erl        # parse + render (incl. GFM tables)
-    │   ├── pi_sidebar.erl          # right rail: title, context, tools
-    │   ├── pi_composer.erl         # input box with accent prompt + footer
-    │   ├── pi_message_panel.erl    # raised background for message blocks
-    │   ├── pi_utils.erl            # styled-string width/slice/wrap helpers
-    │   ├── pi_width.erl            # pure East-Asian/zero-width table
-    │   └── ...                     # text, box, spacer, loader, select_list,
-    │                               # input, editor*, keybindings, keys*,
-    │                               # stdin_buffer, word_navigation, ansi,
-    │                               # truncate, wrap, winch_handler
-    ├── baymax/           # the app (depends on the other three)
+    ├── baymax/           # ACP agent app (agent_core + agent_llm + acp)
     │   ├── baymax_config.erl       # env/.env → model + provider
-    │   ├── baymax_fmt.erl          # styling aliases + duration formatting
-    │   ├── baymax_flags.erl        # per-frame visibility flags component
-    │   ├── baymax_palette_view.erl # command palette: filter + select list
-    │   ├── baymax_transcript.erl   # streaming view over agent events
+    │   ├── baymax_tools.erl        # shared system prompt + tool assembly
     │   ├── baymax_web_search.erl   # Tavily web search (when key set)
-    │   ├── baymax_app.erl          # composition root: components, run loop
-    │   └── baymax.erl              # escript entry point
+    │   ├── baymax_mcp.erl          # MCP stdio + Streamable HTTP clients
+    │   ├── baymax_subagent.erl     # child subagent sessions
+    │   ├── baymax_ask_user.erl     # elicitation form tool
+    │   ├── baymax_plan_tool.erl    # plan/plan_update tool
+    │   ├── baymax_acp_handler.erl  # acp_handler callbacks + persistence
+    │   ├── baymax_acp_session.erl  # per-session agent, commands, compaction
+    │   ├── baymax_acp_format.erl   # transcript/tool → ACP update formatting
+    │   ├── baymax_acp_tools.erl    # ACP fs/terminal/permission bridging
+    │   ├── baymax_session_store.erl # persisted ACP session JSON store
+    │   └── baymax.erl              # escript entry + acp:run setup (--acp)
     └── qwen/             # local Qwen3 embedding + reranking client
         ├── qwen_hub.erl         # HF Hub cache layout, locate/ensure
         ├── qwen_safetensors.erl # safetensors header parse + tensor load
@@ -134,115 +154,134 @@ whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
 
 `agent_core`'s application starts only `pi_core_sup`, a dynamic
 supervisor for prompt runs and parallel tool tasks. The `Agent` itself is
-a GenServer owning its messages, listeners, and queues; on the TUI side
-all widget state lives inside the TUI GenServer. There is no ETS or
-shared mutable state anywhere.
-
-Cross-module access to the TUI state record goes through
-`apps/agent_tui/include/pi_tui.hrl`; see AGENTS.md for why native records
-(`-record #state{}`) must not cross module boundaries.
-
-## agent_tui
-
-`agent_tui` is a port of pi's terminal UI to Erlang components:
-
-- **`pi_tui`** is a GenServer that owns the render loop, the component
-  registry (all widget state), a focus target, and raw-mode stdin.
-  Components call `pi_tui:request_render/1` (a message to the TUI
-  process, callable from anywhere); input listeners return `consume`,
-  `continue`, or `{rewrite, Data}`.
-- **`pi_component`** is the component handle:
-  `#{id, module, tui}`; modules are registered with
-  `pi_tui:register(Tui, Module, Opts)` and implement `init(Opts)`,
-  `render(State, Width, Env)`, and `handle_input(State, Data, Env)`.
-  State is mutated with `pi_component:update/2` (a cast into the TUI
-  journal, applied before the next render) and read from outside with
-  `pi_component:state/1` or during render via
-  `pi_env:component_state/2`.
-- **Widgets**: `pi_text`, `pi_box`, `pi_spacer`, `pi_loader`,
-  `pi_select_list`, `pi_input`, `pi_editor` (multi-line, word wrap,
-  scrolling, visual movement), `pi_markdown`, `pi_sidebar`,
-  `pi_composer`, `pi_message_panel`.
-- **Rendering model**: components return styled binaries and never
-  position the cursor; the cursor line carries the `\e_pi:c\a` marker and
-  `pi_tui` resolves it. Measure text with `pi_utils:visible_width/1`,
-  wrap/slice with `pi_utils`/`pi_wrap`/`pi_truncate` — never
-  `byte_size/1` on styled strings. `pi_width` is the pure East-Asian
-  wide/fullwidth + zero-width table; segmentation is
-  `pi_utils:graphemes/1`.
-- **Input**: `pi_keys` parses legacy escape sequences;
-  `pi_keybindings`/`pi_keys:matches_key/2` match named bindings
-  (backspace, ctrl+left, ...). SGR and legacy X10 mouse reports are
-  buffered and the wheel scrolls the primary viewport.
-
-**Terminal on the BEAM**: the BEAM has no controlling terminal — fd 0/1
-_are_ the terminal. `pi_terminal` therefore reads stdin through
-`open_port({fd, 0, 1}, [binary, in])`, targets `stty` at the real tty
-device (resolved via `ps -o tty=`), and switches the standard io device
-to `encoding: latin1` while running so styled output is byte-transparent
-UTF-8 (the io protocol would otherwise double-encode it); the original
-encoding is restored on cleanup.
-
-**Alt-screen stack** (used by the `baymax` app):
-
-- **`pi_tui_alt_screen`** swaps the inline renderer for a fixed-viewport
-  one: enter/exit writes the 1049 alt-screen, autowrap-off, SGR mouse
-  tracking (1000/1006), and synced-output (2026) sequences; each frame
-  diffs against the previous screen and rewrites only changed rows. It
-  renders **only on `request_render`** — anything that must tick calls
-  `pi_tui:request_render/1` from a process or event handler.
-- **`pi_layout`** is an explicit layout tree (`{leaf, C}` /
-  `{vstack, Gap, Entries}` / `{hstack, Gap, Entries}` /
-  `{scroll, Child, ScrollView}`); entries are `{Tree, Opts}` pairs with
-  `basis` / `grow` / `shrink` / `visible` (closures) / `bg` opts.
-  Visibility is decided per frame by closures reading registered
-  component state — never rebuild the tree per update.
-- **`pi_scroll_view`** is pure scroll state: follow-end, clamping, and
-  `scroll_by`/`scroll_to` semantics. The alt-screen TUI binds
-  pageUp/pageDown/ctrl+home/ctrl+end and the mouse wheel (SGR and legacy
-  X10, 3 lines per notch) to the primary scroll view.
-- **`pi_theme`** is the shared truecolor palette (Tokyo Night-style) plus
-  `paint_line`, which re-opens a base style after every SGR reset.
+a GenServer owning its messages, listeners, and queues; ACP connection
+and session state live in `acp_conn` and `baymax_acp_session`. There is
+no ETS or shared mutable state anywhere.
 
 ## baymax
 
-The `baymax` app is the personal agent: an opencode-style full-screen
-chat client over the same `Agent` runtime:
+The `baymax` app is the ACP agent: it resolves the model provider from
+the environment/.env and implements the `acp_handler` callbacks on top
+of the standalone `acp` library. It has no built-in terminal UI; clients
+such as Zed provide the interface over ACP.
 
-```
-┌ transcript (scrollable, markdown) ──┐  ┌ session title ──────┐
-│ ▌ user prompt                       │  │ Context             │
-│ ▌ assistant reply + GFM tables      │  │  32.0K   25%  $0.05 │
-│ ✓ tool rows                         │  │ Session   1m 03s    │
-│                                     │  │ Tools               │
-│                                     │  │  ● read_file        │
-│                                     │  │ Workspace           │
-│                                     │  │  ~/code/erl/pi      │
-❯ input editor                        │  └─────────────────────┘
-  BUILD · enter send        model name│
-└─────────────────────────────────────┘
-```
+- Tools: `read_file`, `write_file`, `bash` (client fs/terminal bridged
+  when advertised), `web_search`, `ask_user` (form elicitation),
+  `update_plan`, `delegate_task` (read-only child subagent), and MCP
+  tools from client-configured stdio/HTTP MCP servers
+  (`mcp__<server>__<tool>`).
+- Session behavior: modes `ask/code/readonly`, config options `mode` and
+  boolean `auto_approve`, `/help` `/status` `/compact` slash commands,
+  usage updates, `auth/status` (without exposing credentials), and
+  session notices (e.g. unavailable MCP servers).
+- Persistence and lifecycle: transcripts, titles, and modes are stored
+  as JSON under `$XDG_STATE_HOME/baymax/sessions` (`BAYMAX_SESSION_DIR`
+  overrides); `session/load` replays history, while
+  `resume/close/list/delete/set_title/options` are supported.
+- Compaction: `/compact` summarizes the conversation through the model,
+  replaces the agent context with the summary, reports compaction
+  updates, and persists the compacted transcript.
 
-- streaming markdown rendering of assistant replies, including GFM tables
-- the `Thinking…` loader remains after a turn as a static `✻ Thought (Xs)`
-  record above the composer until the next message
-- thought blocks keep their streamed reasoning text in the transcript,
-  under a `✻ Thought (duration)` header
-- the builtin tools (`read_file`, `write_file`, `bash`) plus `web_search`
-  (when `TAVILY_API_KEY` is set) rendered as pending/ok/error rows
-- a right sidebar with live context tokens, percent, cost, session time,
-  tools, and workspace (real runtime data from assistant `usage`)
-- `Ctrl+P` command palette (`/help`, `/clear`, `/quit`)
-- `Esc` aborts a running turn: the task is marked aborted at once and the
-  composer is ready for the next message
-- errors and aborts rendered in place (red), Ctrl+C exits
+## ACP
 
-It is a thin composition: an `{hstack, ...}` of the chat column and a
-42-column sidebar. The chat column is a `{vstack, ...}`
-(`Scroll[transcript]` + loader + palette + composer) whose entries'
-visibility is driven by the registered `baymax_flags` component (read per
-frame via `pi_env:component_state/2`), plus a `pi_agent:subscribe/2`
-listener that appends components to the transcript container.
+`baymax` (the escript default), `baymax --acp`, and `baymax acp` run
+baymax as an Agent Client Protocol v1 server over stdin/stdout, one
+JSON-RPC 2.0 message per line. Nothing else is written to stdout; logger
+output and diagnostics go to stderr.
+
+Supported surface:
+
+- `initialize` (protocol version negotiation, agent info,
+  `authMethods: []`, capability advertisement) and repeated
+  `initialize`; advertises `loadSession`, image/audio/embedded-context
+  prompts, MCP Streamable HTTP, `auth.status`, and session capabilities
+  for list, delete, resume, close, title, options, `systemPrompt`
+  (append/override), and `additionalDirectories`
+- `session/new` with an absolute `cwd` and `mcpServers`: stdio servers
+  are launched as subprocesses and HTTP servers use Streamable HTTP;
+  their tools are exposed as `mcp__<server>__<tool>`. MCP credentials
+  and env values are never logged or persisted. Unavailable servers
+  produce a `notice` when the client advertises `session.notices`
+- `session/new` also accepts `additionalDirectories`, `systemPrompt`,
+  and initial `configOptions`; returns `sessionId`, `modes`, and
+  `configOptions` (including the boolean `auto_approve` option when the
+  client advertises boolean config options)
+- `session/load` (`loadSession: true`): restores a persisted transcript,
+  replays the full conversation history with user/agent message chunks
+  (including image/audio content and `messageId`s), thought chunks, and
+  tool-call updates before responding with the initial mode/option
+  state, and continues the same conversation on later prompts; unknown
+  sessions return `-32002` with `data.sessionId`
+- `session/resume` (no history replay), `session/close` (idempotent,
+  cancels active work), `session/list` (cwd filter, cursor pagination,
+  persisted titles/timestamps), `session/delete`, `session/set_title`
+  (normalized titles), `session/options`, `session/set_mode`, and
+  `session/set_config_option` for the `mode` and `auto_approve` options
+- modes `ask` (request permission before writes/commands), `code`
+  (auto-approve writes/commands), and `readonly` (deny writes/commands)
+- `session/prompt` with `text`, `resource_link`, embedded `resource`
+  (text/blob), `image`, and `audio` content blocks, run asynchronously
+  so cancellation and multiple sessions work concurrently
+- `session/update` streaming of `agent_message_chunk` and
+  `agent_thought_chunk` (with `messageId`), `usage_update`,
+  `tool_call`/`tool_call_update` (`pending` → `in_progress` →
+  `completed`/`failed`, with diff, terminal, and session references),
+  `plan`/`plan_update`/`plan_removed`, `available_commands_update`,
+  `current_mode_update`, `config_option_update`, `session_info_update`,
+  `compaction_update`/`compaction_summary_chunk`, `notice`, and
+  `subagent_update`/`session_message`/`session_message_chunk`
+- slash commands advertised via `available_commands_update`: `/help`,
+  `/status`, and `/compact` (when the client supports compaction);
+  `/compact` summarizes the transcript through the model, replaces the
+  context with the summary, and reports compaction updates/status
+- `session/cancel` prompt cancellation (returns `cancelled`), plus
+  `$/cancel_request` and timeouts for outgoing client requests
+- `session/request_permission` before `write_file` and `bash` in `ask`
+  mode (`allow_once` / `reject_once`; only an explicit `allow_once`
+  approves)
+- `fs/read_text_file` and `fs/write_text_file` when the client
+  advertises those capabilities, falling back to local file IO otherwise;
+  writes report diff content using the old/new text
+- `bash` runs in the client terminal (`terminal/create`,
+  `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`,
+  `terminal/release`) when the client advertises `terminal`, falling
+  back to local `sh -c` otherwise
+- `auth/status` reports credential state (`authenticated` or
+  `unauthenticated`) without exposing secrets; the `acp` library also
+  supports handler callbacks for `authenticate`, `logout`,
+  `auth/status_update`, and `-32000` authentication-required errors
+- elicitation: `ask_user` exposes form-mode `elicitation/create` when
+  the client advertises form support; `acp` also exposes URL-mode
+  parameters and `elicitation/complete`
+- tools `update_plan` (identified plans when advertised, legacy `plan`
+  otherwise), `ask_user`, and `delegate_task`; subagents are exposed as
+  announced child sessions with read-only tools, streamed child updates,
+  session-directed messages, session references, and parent/child work
+  state
+- extension hooks for custom `_…` / `$/…` methods and notifications,
+  `_meta` passthrough for capabilities/session setup/tool calls
+- stop reasons `end_turn`, `max_tokens`, `max_turn_requests`, and
+  `cancelled`; provider errors become JSON-RPC errors
+
+The reusable ACP server library lives in `acp`: `acp_protocol` owns pure
+framing, validation, and conversion helpers; `acp_updates` owns session
+update/notification constructors; `acp_handler` defines the callback
+behaviour; `acp_conn` owns the connection, pending client requests,
+session/child-session tables, and capability-gated update delivery; and
+`acp` provides the stdio runner and public API consumed by agents such as
+baymax. The baymax-specific layer supplies `baymax_acp_handler` (agent
+identity, session callbacks, persistence, and load replay),
+`baymax_acp_session` (one `pi_agent` per session, commands, compaction,
+and event translation), `baymax_acp_format` (transcript and tool
+metadata conversion), `baymax_acp_tools` (builtin tools bridged to client
+filesystem, terminal, and elicitation calls), `baymax_mcp` (stdio and
+HTTP MCP clients), `baymax_subagent` (child sessions), `baymax_ask_user`,
+and `baymax_plan_tool`. `baymax_session_store` persists transcripts as
+JSON under `$XDG_STATE_HOME/baymax/sessions` (default
+`~/.local/state/baymax/sessions`, override with `BAYMAX_SESSION_DIR`).
+Transcripts are written atomically after each completed prompt and on
+session shutdown; the system prompt is rebuilt on load rather than
+stored.
 
 ## qwen
 
@@ -454,7 +493,7 @@ stops after `turn_end`, `continue` forces one more provider request, and
 `nil` is normal scheduling.
 
 The low-level loop also accepts `transform_context` (prune/compact/inject
-before conversion) and `convert_to_llm` (drop UI-only messages).
+before conversion) and `convert_to_llm` (drop non-LLM custom messages).
 
 ## Steering and follow-up queues
 
@@ -511,8 +550,9 @@ These are deliberate scope choices, not accidents:
   it between tool calls and stream chunks.
 - **JSON Schema validation is a subset**, not a full implementation.
 - **Costs are not computed.** Token usage is tracked; `cost_usd` is zero.
-- **No MCP, codemode, proxy, session persistence, or retries yet.** Those
-  are natural next modules.
+- **MCP stdio and Streamable HTTP are supported; SSE is not advertised**
+  (deprecated transport). No codemode, proxy chains, or retries yet. The
+  ACP server persists sessions for `session/load`.
 - **`duration_ms` holds real milliseconds** (integer) everywhere it
   appears in events and tool results.
 
@@ -525,15 +565,12 @@ assistant source order, matching pi.
 
 ## Next steps
 
-1. **Session persistence** — serialize `pi_agent:messages/1` to JSONL and
-   reload it on startup.
-2. **Anthropic provider** — reuse `stream_fn`; map thinking blocks and tool
+1. **Anthropic provider** — reuse `stream_fn`; map thinking blocks and tool
    use.
-3. **Context compaction** — implement `transform_context` with token
-   estimates.
-4. **MCP** — wrap MCP tools as `pi_tool` maps.
-5. **Retries/backoff** — wrap `stream_fn`; keep the no-raise contract.
-6. **More tools** — `edit_file`, `glob`, `grep`, `apply_patch`.
+2. **Retries/backoff** — wrap `stream_fn`; keep the no-raise contract.
+3. **More tools** — `edit_file`, `glob`, `grep`, `apply_patch`.
+4. **Automatic compaction** — trigger compaction from token estimates via
+   `transform_context`.
 
 ## License
 
