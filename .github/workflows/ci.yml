@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Erlang/OTP and rebar3
         uses: erlef/setup-beam@v1
@@ -33,6 +33,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+
+      - name: Install ripgrep
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
 
       - name: Install elp
         run: |

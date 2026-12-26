@@ -2373,6 +2373,24 @@ list_files_tool_test() ->
     end.
 
 search_code_tool_test() ->
+    case rg_available() of
+        false ->
+            ok;
+        true ->
+            search_code_tool_run()
+    end.
+
+rg_available() ->
+    case os:find_executable("rg") of
+        false ->
+            filelib:is_regular("/usr/bin/rg") orelse
+                filelib:is_regular("/opt/homebrew/bin/rg") orelse
+                filelib:is_regular("/usr/local/bin/rg");
+        _Path ->
+            true
+    end.
+
+search_code_tool_run() ->
     Temp = temp_dir(),
     Steps = [
         {call_tools, [
