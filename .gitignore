@@ -5,3 +5,5 @@ deps/
 *.ez
 *.dump
 mix.lock.bak
+.deveco/
+.homegraph/
