@@ -1,0 +1,63 @@
+name: Erlang CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and verify (OTP 29)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Erlang/OTP and rebar3
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.1"
+          rebar3-version: "3.28.1"
+
+      - name: Set up JDK for eqWAlizer
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install elp
+        run: |
+          curl -fsSL -o /tmp/elp.tar.gz \
+            https://github.com/WhatsApp/erlang-language-platform/releases/download/2026-12-14/elp-linux-x86_64-unknown-linux-gnu-otp-29.1.tar.gz
+          tar -xzf /tmp/elp.tar.gz -C /tmp
+          chmod +x /tmp/elp
+          sudo mv /tmp/elp /usr/local/bin/elp
+
+      - name: Compile
+        run: rebar3 compile
+
+      - name: Check formatting
+        run: rebar3 fmt --check
+
+      - name: Lint
+        run: rebar3 lint
+
+      - name: Run tests
+        run: rebar3 eunit
+
+      - name: Static type check (eqWAlizer)
+        run: elp eqwalize-all --no-connect
+
+      - name: Build escript
+        run: |
+          rebar3 escriptize
+          test -x _build/default/bin/baymax
