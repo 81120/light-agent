@@ -33,7 +33,7 @@
 
 run(Opts) ->
     setup_logger(),
-    _ = io:setopts(standard_io, [binary, {encoding, latin1}]),
+    _ = io:setopts(standard_io, [binary, {encoding, utf8}]),
     ok = setup(Opts),
     {ok, Conn} = start_link(maps:remove(setup, Opts)),
     try

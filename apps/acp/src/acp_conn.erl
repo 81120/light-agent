@@ -1288,5 +1288,5 @@ format_error(Reason) ->
     unicode:characters_to_binary(io_lib:format("~p", [Reason])).
 
 default_writer(Line) ->
-    _ = file:write(standard_io, [Line, <<"\n">>]),
+    _ = io:format(standard_io, "~ts~n", [Line]),
     ok.
