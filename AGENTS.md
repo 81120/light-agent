@@ -7,7 +7,7 @@ in every change.
 
 ## Apps
 
-Five rebar3 apps in this umbrella project, one directory each under
+Four rebar3 apps in this umbrella project, one directory each under
 `apps/`, modules in `apps/<app>/src/*.erl`:
 
 ```
@@ -35,20 +35,15 @@ baymax/       baymax ACP agent: baymax_config (env/.env → provider),
               tool bridge), baymax_mcp (MCP stdio + Streamable HTTP
               clients), baymax_subagent (child subagent sessions),
               baymax_ask_user (elicitation tool), baymax_plan_tool (plan
-              updates), baymax_session_store (persisted ACP session JSON
-              store), baymax (escript entry: ACP default, `--acp`/`acp`
+              updates), baymax_session_store (persisted ACP session
+              JSONL transcript store), baymax (escript entry: ACP default,
+              `--acp`/`acp`
               aliases); depends on agent_core, agent_llm, and acp
-qwen/         local Qwen3 embedding + reranking: qwen_hub (Hugging Face
-              Hub cache: locate/ensure, standard models--ORG--NAME
-              layout), qwen_safetensors, qwen_tokenizer (byte-level BPE,
-              NFC, pretokenizer, merges), qwen_model (embed/rerank) and
-              qwen_port (length-prefixed JSON to the external inference
-              helper); no app deps
 ```
 
 - Module prefixes are `pi_*` (agent_core/agent_llm), `acp_*` (acp),
-  `baymax_*` (baymax), and `qwen_*` (qwen), e.g. `pi_agent`, `pi_loop`,
-  `pi_openai`, `pi_schema`, `acp_protocol`.
+  and `baymax_*` (baymax), e.g. `pi_agent`, `pi_loop`, `pi_openai`,
+  `pi_schema`, `acp_protocol`.
 - `agent_core`'s application starts only `pi_core_sup`, a dynamic
   supervisor for prompt runs and parallel tool tasks
   (`pi_task:start_link/1`). There is no shared ETS state anywhere in the
@@ -59,7 +54,7 @@ qwen/         local Qwen3 embedding + reranking: qwen_hub (Hugging Face
 
 ```sh
 rebar3 compile         # compile the whole umbrella
-rebar3 eunit           # all suites (agent + acp + baymax + qwen)
+rebar3 eunit           # all suites (agent + acp + baymax)
 rebar3 fmt -w          # erlfmt, print width 80; MUST be clean
 rebar3 fmt --check     # verify formatting before finishing
 rebar3 lint            # Elvis: naming, complexity, structure, best practices
@@ -85,9 +80,6 @@ naming, complexity, code structure, and best practices.
 - The HTTP client adds OTP lib paths that may be missing from the code
   path (needed for `httpc`'s `http_util`) before issuing a request;
   `pi_openai:ensure_otp_paths/0` is the hook for that.
-- `qwen` inference is delegated to an external helper process exposed via
-  `QWEN_INFERENCE_HELPER` (length-prefixed JSON over a port); the Erlang
-  side is `qwen_port`/`qwen_model`.
 - Do not use `send/2` (not a BIF): use `erlang:send/2` or `!`. Erlang
   function names cannot contain `?`; use `aborted/1`, `streaming/1`,
   `partial_emitted/0`.
@@ -203,7 +195,8 @@ prefer classic records for consistency when editing them.
   subagent child sessions in `baymax_subagent`, elicitation and plan
   tools in `baymax_ask_user`/`baymax_plan_tool`, identity/session
   callbacks and load replay in `baymax_acp_handler`, and persisted JSON
-  transcripts in `baymax_session_store`. The `acp` library must stay
+  transcripts in `baymax_session_store` (append-only JSONL event log
+  with `meta`/`message`/`reset` events). The `acp` library must stay
   agent-agnostic: `_meta` passthrough, extension method hooks, update
   capability gating (notices/compaction/plan/subagents), and child
   session restrictions belong in `acp_protocol`/`acp_conn`/`acp_updates`;
@@ -224,40 +217,15 @@ prefer classic records for consistency when editing them.
   from the restored transcript. Tests inject a temporary store dir and
   never write to the user's state directory.
 
-## qwen rules (`apps/qwen/`)
-
-- The forward pass is **not** in Erlang: `qwen_model` sends
-  length-prefixed JSON (`{packet, 4}`) to the executable in
-  `QWEN_INFERENCE_HELPER` through `qwen_port:call/1`. Keep the request
-  protocol (`op` = `embed` / `embed_batch` / `rerank` / `rerank_batch`)
-  aligned with the helper.
-- Hub cache conventions: honor `HF_HUB_CACHE`/`HF_HOME`/
-  `XDG_CACHE_HOME`, standard `models--ORG--NAME` layout, sha256 blobs
-  + symlinked snapshots. Tests never download: use `qwen_hub:locate/2`
-  (read-only) and skip silently when the snapshot is absent;
-  `qwen_hub:ensure/2`/`ensure_bang/2` are for runtime code only.
-- Use the official Qwen3-Reranker suffix
-  (`<|im_start|>think\n\n<|im_start|>assistant\n\n` tail) in
-  `qwen_model`; do not change it.
-- Tokenizer changes must keep the 45-case reference suite
-  (`apps/qwen/test/tokenizer_reference.json`) passing when the snapshot
-  is cached.
-
 ## Testing
 
 - eunit suites live in `apps/agent_core/test`, `apps/agent_llm/test`,
-  `apps/acp/test`, `apps/baymax/test`, and `apps/qwen/test` (hub,
-  safetensors, tokenizer + 45-case reference suite, model). 123 tests
-  total.
+  `apps/acp/test`, and `apps/baymax/test`. 108 tests total.
 - Agent tests use the `pi_scripted` provider (deterministic `stream_fn`)
   — never hit the network in tests. ACP library tests use a fake handler
   and line writer; baymax ACP tests add a scripted provider and temporary
   session store dir. Tests never use real stdio, a real provider, or the
   user's state directory.
-- qwen tests are hermetic (raw binary fixtures); the real-model
-  integration tests run only when the Qwen snapshots are already in the
-  HF cache (`qwen_hub:locate/2` guard, silent skip otherwise) and the
-  external inference helper is configured; they never download.
 - Every new ACP/session/agent-core feature needs a test in the matching
   suite; run `rebar3 eunit` before finishing.
 - When updating code, keep everything around it consistent in the same
@@ -272,6 +240,5 @@ No local terminal UI (integrate through ACP clients), no MCP SSE
 transport (deprecated; stdio and Streamable HTTP are supported), no
 retries/backoff, no Anthropic provider, no automatic context compaction
 trigger (manual `/compact` is supported; see README "Next steps"). A
-native in-BEAM model implementation was deliberately avoided (`qwen`
-uses the external inference helper instead). If a task touches one of
-those, confirm scope before building it.
+native in-BEAM model implementation is out of scope. If a task touches
+one of those, confirm scope before building it.

@@ -37,28 +37,90 @@ save(Dir, SessionId, Data) ->
         false ->
             {error, invalid_session_id};
         true ->
-            Path = session_path(Dir, SessionId),
-            UpdatedMs = erlang:system_time(millisecond),
-            Payload0 = #{
-                <<"version">> => 1,
-                <<"sessionId">> => SessionId,
-                <<"cwd">> => maps:get(cwd, Data, <<>>),
-                <<"updatedAt">> => iso8601(UpdatedMs),
-                <<"updatedAtMs">> => UpdatedMs,
-                <<"mode">> => maps:get(mode, Data, <<"ask">>),
-                <<"messages">> => encode_messages(
-                    maps:get(messages, Data, [])
-                )
-            },
-            Payload =
-                case maps:get(title, Data, nil) of
-                    Title when is_binary(Title) ->
-                        Payload0#{<<"title">> => Title};
-                    _ ->
-                        Payload0
-                end,
-            write_atomic(Path, acp_protocol:encode(Payload))
+            save_jsonl(Dir, SessionId, Data)
     end.
+
+save_jsonl(Dir, SessionId, Data) ->
+    Path = jsonl_path(Dir, SessionId),
+    UpdatedMs = erlang:system_time(millisecond),
+    Meta = meta_event(SessionId, Data, UpdatedMs),
+    NewEncoded = encode_messages(maps:get(messages, Data, [])),
+    case file:read_file(Path) of
+        {ok, Bin} ->
+            case parse_jsonl(Bin, SessionId) of
+                {ok, _ExistingData, ExistingEncoded} ->
+                    Lines = append_events(
+                        Meta, ExistingEncoded, NewEncoded
+                    ),
+                    append_lines(Path, Lines);
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, enoent} ->
+            Lines =
+                case NewEncoded of
+                    [] -> [Meta];
+                    _ -> [Meta, reset_event(NewEncoded)]
+                end,
+            write_atomic(Path, lines_binary(Lines));
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+meta_event(SessionId, Data, UpdatedMs) ->
+    Base = #{
+        <<"kind">> => <<"meta">>,
+        <<"version">> => 2,
+        <<"sessionId">> => SessionId,
+        <<"cwd">> => maps:get(cwd, Data, <<>>),
+        <<"updatedAt">> => iso8601(UpdatedMs),
+        <<"updatedAtMs">> => UpdatedMs,
+        <<"mode">> => maps:get(mode, Data, <<"ask">>)
+    },
+    case maps:get(title, Data, nil) of
+        Title when is_binary(Title) ->
+            Base#{<<"title">> => Title};
+        _ ->
+            Base#{<<"title">> => null}
+    end.
+
+reset_event(EncodedMessages) ->
+    #{
+        <<"kind">> => <<"reset">>,
+        <<"messages">> => EncodedMessages
+    }.
+
+append_events(Meta, ExistingEncoded, NewEncoded) ->
+    Case = lists:prefix(ExistingEncoded, NewEncoded),
+    case Case of
+        true ->
+            Tail = drop(NewEncoded, length(ExistingEncoded)),
+            [
+                Meta
+                | [
+                    #{
+                        <<"kind">> => <<"message">>,
+                        <<"message">> => Encoded
+                    }
+                 || Encoded <- Tail
+                ]
+            ];
+        false ->
+            [Meta, reset_event(NewEncoded)]
+    end.
+
+append_lines(Path, Lines) ->
+    _ = filelib:ensure_dir(Path),
+    case file:write_file(Path, lines_binary(Lines), [append]) of
+        ok -> ok;
+        {error, Reason} -> {error, Reason}
+    end.
+
+lines_binary(Lines) ->
+    iolist_to_binary([
+        [acp_protocol:encode(Line), <<"\n">>]
+     || Line <- Lines
+    ]).
 
 list(false) ->
     {ok, []};
@@ -69,27 +131,17 @@ list(Dir) ->
         {error, Reason} ->
             {error, Reason};
         {ok, Names} ->
+            SessionIds = listed_session_ids(Names),
             Sessions = lists:filtermap(
-                fun(Name) ->
-                    BinName = name_binary(Name),
-                    case filename:extension(BinName) of
-                        <<".json">> ->
-                            SessionId = filename:basename(
-                                BinName, <<".json">>
-                            ),
-                            case load(Dir, SessionId) of
-                                {ok, Data} ->
-                                    {true, Data#{
-                                        session_id => SessionId
-                                    }};
-                                _ ->
-                                    false
-                            end;
+                fun(SessionId) ->
+                    case load(Dir, SessionId) of
+                        {ok, Data} ->
+                            {true, Data#{session_id => SessionId}};
                         _ ->
                             false
                     end
                 end,
-                Names
+                SessionIds
             ),
             Sorted = lists:sort(
                 fun(A, B) ->
@@ -101,6 +153,20 @@ list(Dir) ->
             {ok, Sorted}
     end.
 
+listed_session_ids(Names) ->
+    lists:filtermap(
+        fun(Name) ->
+            BinName = name_binary(Name),
+            case filename:extension(BinName) of
+                <<".jsonl">> ->
+                    {true, filename:basename(BinName, <<".jsonl">>)};
+                _ ->
+                    false
+            end
+        end,
+        Names
+    ).
+
 delete(false, _SessionId) ->
     ok;
 delete(Dir, SessionId) ->
@@ -108,12 +174,14 @@ delete(Dir, SessionId) ->
         false ->
             {error, invalid_session_id};
         true ->
-            Path = session_path(Dir, SessionId),
-            case file:delete(Path) of
-                ok -> ok;
-                {error, enoent} -> ok;
-                {error, Reason} -> {error, Reason}
-            end
+            delete_file(jsonl_path(Dir, SessionId))
+    end.
+
+delete_file(Path) ->
+    case file:delete(Path) of
+        ok -> ok;
+        {error, enoent} -> ok;
+        {error, Reason} -> {error, Reason}
     end.
 
 load(false, _SessionId) ->
@@ -123,52 +191,132 @@ load(Dir, SessionId) ->
         false ->
             {error, not_found};
         true ->
-            Path = session_path(Dir, SessionId),
-            case file:read_file(Path) of
-                {error, enoent} ->
-                    {error, not_found};
-                {error, Reason} ->
-                    {error, Reason};
-                {ok, Bin} ->
-                    load_binary(Bin, SessionId)
+            load_path(Dir, SessionId)
+    end.
+
+load_path(Dir, SessionId) ->
+    case file:read_file(jsonl_path(Dir, SessionId)) of
+        {ok, Bin} ->
+            case parse_jsonl(Bin, SessionId) of
+                {ok, Data, _Encoded} -> {ok, Data};
+                {error, Reason} -> {error, Reason}
+            end;
+        {error, enoent} ->
+            {error, not_found};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+parse_jsonl(Bin, SessionId) ->
+    Lines = binary:split(Bin, <<"\n">>, [global]),
+    Initial = #{
+        seen => false,
+        meta => #{},
+        messages => [],
+        encoded => []
+    },
+    Result = lists:foldl(
+        fun(Line, Acc) ->
+            case Acc of
+                {error, _} -> Acc;
+                {ok, State} -> apply_jsonl_line(Line, SessionId, State)
+            end
+        end,
+        {ok, Initial},
+        Lines
+    ),
+    case Result of
+        {error, Reason} ->
+            {error, Reason};
+        {ok, State} ->
+            finalize_jsonl(State)
+    end.
+
+apply_jsonl_line(Line, SessionId, State) ->
+    Trimmed = string:trim(Line),
+    case Trimmed of
+        <<>> ->
+            {ok, State};
+        _ ->
+            try json:decode(Trimmed) of
+                Event when is_map(Event) ->
+                    apply_jsonl_event(Event, SessionId, State);
+                _ ->
+                    {ok, State}
+            catch
+                _:_ -> {ok, State}
             end
     end.
 
-load_binary(Bin, SessionId) ->
-    try json:decode(Bin) of
-        Payload when is_map(Payload) ->
-            decode_session(Payload, SessionId);
+apply_jsonl_event(
+    #{<<"kind">> := <<"meta">>, <<"version">> := 2} = Meta,
+    SessionId,
+    State
+) ->
+    EventSid = maps:get(<<"sessionId">>, Meta, SessionId),
+    case EventSid of
+        SessionId ->
+            OldMeta = maps:get(meta, State),
+            {ok, State#{
+                seen := true,
+                meta := maps:merge(OldMeta, Meta)
+            }};
         _ ->
             {error, invalid_session}
-    catch
-        _:_ -> {error, invalid_session}
-    end.
-
-decode_session(
-    #{
-        <<"version">> := 1,
-        <<"sessionId">> := SessionId,
-        <<"cwd">> := Cwd,
-        <<"messages">> := RawMessages
-    } = Payload,
-    SessionId
-) when is_binary(Cwd), is_list(RawMessages) ->
-    case decode_messages(RawMessages, []) of
-        {ok, Messages} ->
-            UpdatedMs = decode_updated_ms(Payload),
-            {ok, #{
-                cwd => Cwd,
-                messages => Messages,
-                title => decode_title(maps:get(<<"title">>, Payload, nil)),
-                mode => decode_mode(maps:get(<<"mode">>, Payload, nil)),
-                updated_at => decode_updated_at(Payload, UpdatedMs),
-                updated_at_ms => UpdatedMs
+    end;
+apply_jsonl_event(
+    #{<<"kind">> := <<"meta">>}, _SessionId, _State
+) ->
+    {error, invalid_session};
+apply_jsonl_event(
+    #{<<"kind">> := <<"message">>, <<"message">> := Encoded},
+    _SessionId,
+    State
+) when is_map(Encoded) ->
+    case decode_message(Encoded) of
+        {ok, Message} ->
+            {ok, State#{
+                messages := [Message | maps:get(messages, State)],
+                encoded := [Encoded | maps:get(encoded, State)]
             }};
         error ->
             {error, invalid_session}
     end;
-decode_session(_Payload, _SessionId) ->
-    {error, invalid_session}.
+apply_jsonl_event(
+    #{<<"kind">> := <<"reset">>, <<"messages">> := RawMessages},
+    _SessionId,
+    State
+) when is_list(RawMessages) ->
+    case decode_messages(RawMessages, []) of
+        {ok, Messages} ->
+            {ok, State#{
+                messages := lists:reverse(Messages),
+                encoded := lists:reverse(RawMessages)
+            }};
+        error ->
+            {error, invalid_session}
+    end;
+apply_jsonl_event(_Event, _SessionId, State) ->
+    {ok, State}.
+
+finalize_jsonl(State) ->
+    #{seen := Seen, meta := Meta} = State,
+    Cwd = maps:get(<<"cwd">>, Meta, nil),
+    case Seen andalso is_binary(Cwd) of
+        true ->
+            UpdatedMs = decode_updated_ms(Meta),
+            Data = #{
+                cwd => Cwd,
+                messages => lists:reverse(maps:get(messages, State)),
+                title => decode_title(maps:get(<<"title">>, Meta, nil)),
+                mode => decode_mode(maps:get(<<"mode">>, Meta, nil)),
+                updated_at => decode_updated_at(Meta, UpdatedMs),
+                updated_at_ms => UpdatedMs
+            },
+            {ok, Data, lists:reverse(maps:get(encoded, State))};
+        false ->
+            {error, invalid_session}
+    end.
 
 encode_messages(Messages) ->
     [
@@ -514,10 +662,13 @@ dir_binary(Dir) -> list_to_binary(Dir).
 name_binary(Name) when is_binary(Name) -> Name;
 name_binary(Name) -> list_to_binary(Name).
 
-session_path(Dir, SessionId) ->
+jsonl_path(Dir, SessionId) ->
+    session_path(Dir, SessionId, <<".jsonl">>).
+
+session_path(Dir, SessionId, Extension) ->
     filename:join(
         dir_binary(Dir),
-        <<SessionId/binary, ".json">>
+        <<SessionId/binary, Extension/binary>>
     ).
 
 valid_session_id(SessionId) when
@@ -557,6 +708,10 @@ write_atomic(Path, Bin) ->
             _ = file:delete(Tmp),
             {error, Reason}
     end.
+
+drop(List, N) when N =< 0 -> List;
+drop([], _N) -> [];
+drop([_ | Tail], N) -> drop(Tail, N - 1).
 
 state_base() ->
     case env_value("XDG_STATE_HOME") of

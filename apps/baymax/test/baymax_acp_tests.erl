@@ -1320,7 +1320,8 @@ session_load_errors_and_empty_test() ->
             }),
             ?assertEqual(-32602, maps:get(<<"code">>, BadCwd)),
             ok = file:write_file(
-                filename:join(Store, <<"sess_corrupt.json">>), <<"not json">>
+                filename:join(Store, <<"sess_corrupt.jsonl">>),
+                <<"not json\n">>
             ),
             Corrupt = request_error(Conn, 5, <<"session/load">>, #{
                 <<"sessionId">> => <<"sess_corrupt">>,

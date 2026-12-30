@@ -84,7 +84,7 @@ roundtrip_save_load_test() ->
         ),
         ?assertMatch(
             {ok, _},
-            file:read_file(filename:join(Temp, <<"sess_1.json">>))
+            file:read_file(filename:join(Temp, <<"sess_1.jsonl">>))
         ),
         {ok, Loaded} = baymax_session_store:load(Temp, SessionId),
         ?assertEqual(<<"/tmp">>, maps:get(cwd, Loaded)),
@@ -152,20 +152,23 @@ missing_and_invalid_test() ->
             baymax_session_store:load(Temp, <<"../escape">>)
         ),
         ok = file:write_file(
-            filename:join(Temp, <<"sess_bad.json">>), <<"not json">>
+            filename:join(Temp, <<"sess_bad.jsonl">>), <<"not json\n">>
         ),
         ?assertEqual(
             {error, invalid_session},
             baymax_session_store:load(Temp, <<"sess_bad">>)
         ),
         ok = file:write_file(
-            filename:join(Temp, <<"sess_wrong.json">>),
-            acp_protocol:encode(#{
-                <<"version">> => 2,
-                <<"sessionId">> => <<"sess_wrong">>,
-                <<"cwd">> => <<"/tmp">>,
-                <<"messages">> => []
-            })
+            filename:join(Temp, <<"sess_wrong.jsonl">>),
+            [
+                acp_protocol:encode(#{
+                    <<"kind">> => <<"meta">>,
+                    <<"version">> => 3,
+                    <<"sessionId">> => <<"sess_wrong">>,
+                    <<"cwd">> => <<"/tmp">>
+                }),
+                <<"\n">>
+            ]
         ),
         ?assertEqual(
             {error, invalid_session},
@@ -183,3 +186,120 @@ default_dir_test() ->
     Dir = baymax_session_store:default_dir(),
     ?assert(is_binary(Dir)),
     ?assertNotEqual(nomatch, binary:match(Dir, <<"baymax">>)).
+
+jsonl_events_test() ->
+    Temp = temp_dir(),
+    try
+        Sid = <<"sess_jsonl">>,
+        M1 = pi_message:user(<<"one">>, 1.0),
+        ?assertEqual(
+            ok,
+            baymax_session_store:save(Temp, Sid, #{
+                cwd => <<"/tmp">>,
+                messages => [M1],
+                mode => <<"ask">>
+            })
+        ),
+        Path = filename:join(Temp, <<"sess_jsonl.jsonl">>),
+        {ok, Bin1} = file:read_file(Path),
+        L1 = line_list(Bin1),
+        ?assertEqual(2, length(L1)),
+        [MetaLine1, ResetLine] = [json:decode(Line) || Line <- L1],
+        ?assertEqual(<<"meta">>, maps:get(<<"kind">>, MetaLine1)),
+        ?assertEqual(2, maps:get(<<"version">>, MetaLine1)),
+        ?assertEqual(<<"reset">>, maps:get(<<"kind">>, ResetLine)),
+        M2 = pi_message:assistant_text(<<"two">>, [{timestamp, 2.0}]),
+        ?assertEqual(
+            ok,
+            baymax_session_store:save(Temp, Sid, #{
+                cwd => <<"/tmp">>,
+                messages => [M1, M2],
+                mode => <<"code">>,
+                title => <<"Chat">>
+            })
+        ),
+        {ok, Bin2} = file:read_file(Path),
+        L2 = line_list(Bin2),
+        ?assertEqual(4, length(L2)),
+        ?assertEqual(lists:sublist(L1, 2), lists:sublist(L2, 2)),
+        ?assertEqual(
+            <<"message">>,
+            maps:get(<<"kind">>, json:decode(lists:last(L2)))
+        ),
+        {ok, Loaded2} = baymax_session_store:load(Temp, Sid),
+        ?assertEqual([user, assistant], [
+            maps:get(type, M)
+         || M <- maps:get(messages, Loaded2)
+        ]),
+        ?assertEqual(<<"Chat">>, maps:get(title, Loaded2)),
+        ?assertEqual(<<"code">>, maps:get(mode, Loaded2)),
+        M3 = pi_message:user(<<"summary">>, 3.0),
+        ?assertEqual(
+            ok,
+            baymax_session_store:save(Temp, Sid, #{
+                cwd => <<"/tmp">>,
+                messages => [M3],
+                mode => <<"ask">>
+            })
+        ),
+        {ok, Bin3} = file:read_file(Path),
+        L3 = line_list(Bin3),
+        ?assertEqual(6, length(L3)),
+        ?assertEqual(
+            <<"reset">>,
+            maps:get(<<"kind">>, json:decode(lists:last(L3)))
+        ),
+        {ok, Loaded3} = baymax_session_store:load(Temp, Sid),
+        [Summary] = maps:get(messages, Loaded3),
+        ?assertEqual(<<"summary">>, pi_message:text(Summary)),
+        ?assertEqual(nil, maps:get(title, Loaded3)),
+        ok = file:write_file(
+            Path, <<"{\"kind\":\"message\",\"message\":">>, [append]
+        ),
+        {ok, Loaded4} = baymax_session_store:load(Temp, Sid),
+        [Summary2] = maps:get(messages, Loaded4),
+        ?assertEqual(<<"summary">>, pi_message:text(Summary2)),
+        ok = baymax_session_store:save(Temp, Sid, #{
+            cwd => <<"/tmp">>, messages => [M3], mode => <<"ask">>
+        }),
+        {ok, Loaded5} = baymax_session_store:load(Temp, Sid),
+        [Summary3] = maps:get(messages, Loaded5),
+        ?assertEqual(<<"summary">>, pi_message:text(Summary3))
+    after
+        file:del_dir_r(Temp)
+    end.
+
+legacy_json_ignored_test() ->
+    Temp = temp_dir(),
+    try
+        Sid = <<"sess_legacy">>,
+        Ok = file:write_file(
+            filename:join(Temp, <<"sess_legacy.json">>),
+            acp_protocol:encode(#{
+                <<"version">> => 1,
+                <<"sessionId">> => Sid,
+                <<"cwd">> => <<"/tmp">>,
+                <<"messages">> => []
+            })
+        ),
+        ?assertEqual(ok, Ok),
+        ?assertEqual(
+            {error, not_found},
+            baymax_session_store:load(Temp, Sid)
+        ),
+        ?assertEqual({ok, []}, baymax_session_store:list(Temp)),
+        ok = baymax_session_store:delete(Temp, Sid),
+        ?assertMatch(
+            {ok, _},
+            file:read_file(filename:join(Temp, <<"sess_legacy.json">>))
+        )
+    after
+        file:del_dir_r(Temp)
+    end.
+
+line_list(Bin) ->
+    [
+        Line
+     || Line <- binary:split(Bin, <<"\n">>, [global]),
+        Line =/= <<>>
+    ].

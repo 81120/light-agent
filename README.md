@@ -25,10 +25,7 @@ It is a small, readable agent runtime rather than a full product:
   bridging, plans, notices, slash commands, compaction, and subagent
   child sessions; the reusable protocol and connection library lives in
   the standalone `acp` app; there is no built-in terminal UI
-- a local Qwen3 embedding/reranking client (`qwen`): Hugging Face Hub
-  cache reuse plus a length-prefixed JSON port to an external inference
-  helper
-- 123 eunit tests: 19 agent-runtime, 5 LLM, 33 ACP, 49 baymax, 17 qwen
+- 108 eunit tests: 19 agent-runtime, 5 LLM, 33 ACP, 51 baymax
 - pure Erlang/OTP; the runtime uses only OTP standard libraries
   (built-in `json`, `inets`/`httpc`, `gen_server`, `ssl`, `atomics`)
 
@@ -87,11 +84,6 @@ reads `.env` from its working directory (the session workspace). If the
 client launches the agent from another workspace, export the variables in
 the client environment or source the repo `.env` in a wrapper command.
 
-The local Qwen models require an external inference helper (MLX/ONNX)
-whose executable path is given by `QWEN_INFERENCE_HELPER`; without it
-`qwen_port:available/0` is `false`, `qwen_model` calls raise
-`{qwen_port, no_helper}`, and the integration tests skip.
-
 The `search_code` tool uses ripgrep (`rg`) from `RG_BIN`, `PATH`, or common
 install locations (`/opt/homebrew/bin/rg`, `/usr/local/bin/rg`, `/usr/bin/rg`).
 
@@ -99,7 +91,7 @@ install locations (`/opt/homebrew/bin/rg`, `/usr/local/bin/rg`, `/usr/bin/rg`).
 
 ```
 .
-├── rebar.config          # rebar3 umbrella: five apps under apps/
+├── rebar.config          # rebar3 umbrella: four apps under apps/
 ├── config/sys.config     # runtime config
 └── apps/
     ├── acp/              # standalone Agent Client Protocol server library
@@ -147,14 +139,8 @@ install locations (`/opt/homebrew/bin/rg`, `/usr/local/bin/rg`, `/usr/bin/rg`).
     │   ├── baymax_acp_session.erl  # per-session agent, commands, compaction
     │   ├── baymax_acp_format.erl   # transcript/tool → ACP update formatting
     │   ├── baymax_acp_tools.erl    # ACP fs/terminal/permission bridging
-    │   ├── baymax_session_store.erl # persisted ACP session JSON store
+    │   ├── baymax_session_store.erl # persisted ACP session JSONL transcript store
     │   └── baymax.erl              # escript entry + acp:run setup (--acp)
-    └── qwen/             # local Qwen3 embedding + reranking client
-        ├── qwen_hub.erl         # HF Hub cache layout, locate/ensure
-        ├── qwen_safetensors.erl # safetensors header parse + tensor load
-        ├── qwen_tokenizer.erl   # byte-level BPE (NFC, pretokenizer, merges)
-        ├── qwen_port.erl        # length-prefixed JSON port to the helper
-        └── qwen_model.erl       # embed / rerank over the helper
 ```
 
 `agent_core`'s application starts only `pi_core_sup`, a dynamic
@@ -184,9 +170,10 @@ such as Zed provide the interface over ACP.
   usage updates, `auth/status` (without exposing credentials), and
   session notices (e.g. unavailable MCP servers).
 - Persistence and lifecycle: transcripts, titles, and modes are stored
-  as JSON under `$XDG_STATE_HOME/baymax/sessions` (`BAYMAX_SESSION_DIR`
-  overrides); `session/load` replays history, while
-  `resume/close/list/delete/set_title/options` are supported.
+  as append-only JSONL event logs (`<sessionId>.jsonl`: `meta`,
+  `message`, and `reset` events) under `$XDG_STATE_HOME/baymax/sessions`
+  (`BAYMAX_SESSION_DIR` overrides). `session/load` replays history,
+  while `resume/close/list/delete/set_title/options` are supported.
 - Compaction: `/compact` summarizes the conversation through the model,
   replaces the agent context with the summary, reports compaction
   updates, and persists the compacted transcript.
@@ -286,50 +273,13 @@ metadata conversion), `baymax_acp_tools` (builtin tools bridged to client
 filesystem, terminal, and elicitation calls), `baymax_mcp` (stdio and
 HTTP MCP clients), `baymax_subagent` (child sessions), `baymax_ask_user`,
 and `baymax_plan_tool`. `baymax_session_store` persists transcripts as
-JSON under `$XDG_STATE_HOME/baymax/sessions` (default
-`~/.local/state/baymax/sessions`, override with `BAYMAX_SESSION_DIR`).
-Transcripts are written atomically after each completed prompt and on
-session shutdown; the system prompt is rebuilt on load rather than
-stored.
-
-## qwen
-
-The `qwen` app drives Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B
-locally: the Erlang side owns the Hugging Face Hub cache, tokenizer
-fixtures, and tensor parsing, while the forward pass runs in an external
-helper (MLX/ONNX) reached over a port.
-
-```erlang
-Repo = <<"Qwen/Qwen3-Embedding-0.6B">>,
-M = qwen_model:load(Repo, [{dir, <<"/path/to/snapshot">>}]),
-Vec = qwen_model:embed(M, <<"What is the capital of France?">>,
-                       [{instruct, <<"Given a web search query, retrieve relevant passages that answer the query">>}]),
-%% => 1024 floats, L2-normalized (last-token pooling)
-
-R = qwen_model:load(<<"Qwen/Qwen3-Reranker-0.6B">>, []),
-Score = qwen_model:rerank(R, Query, Document),
-%% => 0.99984 (P(relevant), sigmoid of yes/no logits)
-qwen_model:rerank_batch(R, Query, Documents).
-```
-
-- **`qwen_hub`** speaks the standard `huggingface_hub` cache layout
-  (`HF_HUB_CACHE`/`HF_HOME`/`XDG_CACHE_HOME`, `refs`/`blobs`/`snapshots`,
-  sha256-addressed blobs, symlinked snapshots), so a cache warmed by any
-  other HF stack is reused as-is; `ensure/2` downloads only missing
-  files, `ensure_bang/2` raises.
-- **`qwen_tokenizer`** is a byte-level BPE implementation: NFC
-  normalization, the GPT-2-style pretokenizer, ranked merges, and
-  added-token splitting. It passes the 45-case reference suite in
-  `apps/qwen/test/tokenizer_reference.json` (skipped when the snapshot
-  is not cached).
-- **`qwen_safetensors`** parses the header and loads raw tensor binaries.
-- **`qwen_port`** speaks length-prefixed JSON (`{packet, 4}`) to the
-  executable named by `QWEN_INFERENCE_HELPER`; without it,
-  `available/0` is `false`.
-- **`qwen_model`** composes them: `embed/2,3` and `embed_batch/2`
-  (last-token pool + L2 norm, `Instruct: ...\nQuery:` prefixing) and
-  `rerank/3`/`rerank_batch/3` (official reranker prompt, sigmoid over
-  the `yes`/`no` logits, using the official Qwen3-Reranker suffix).
+append-only JSONL event logs under `$XDG_STATE_HOME/baymax/sessions`
+(default `~/.local/state/baymax/sessions`, override with
+`BAYMAX_SESSION_DIR`). Each `<sessionId>.jsonl` file contains `meta`
+events (cwd/title/mode/timestamps), `message` events appended per
+transcript message, and `reset` events when the transcript is replaced
+(e.g. after compaction); truncated trailing lines are ignored on load.
+The system prompt is rebuilt on load rather than stored.
 
 ## The mental model
 
